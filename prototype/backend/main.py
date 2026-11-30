@@ -5,7 +5,7 @@ import time
 from pathlib import Path
 from typing import Any, Dict, Set
 
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Request, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
@@ -14,9 +14,9 @@ from .sync_scheduler import LookAheadSyncScheduler
 FRONTEND_DIR = Path(__file__).resolve().parent.parent / "frontend"
 
 app = FastAPI(
-    title="Otonom Klasik Müzik Orkestrası — Canlı Senkron Prototipi",
-    description="JaCaMo (BDI + CArtAgO + Moise+) + Look-Ahead Measure Buffering + Priority Queue Ses Motoru",
-    version="1.1.0",
+    title="Autonomous Classical Music Orchestra — JaCaMo + Live Sync",
+    description="Real JaCaMo 1.3.1 (Jason, CArtAgO, Moise+) + Python Look-Ahead Measure Buffering + Web Audio Stage",
+    version="1.2.0",
 )
 
 
@@ -57,6 +57,42 @@ async def serve_index() -> FileResponse:
 @app.get("/api/status")
 async def api_status() -> Dict[str, Any]:
     return scheduler.get_status()
+
+
+# ==================== REAL JACAMO 1.3.1 JVM BRIDGE ENDPOINTS ====================
+
+
+@app.post("/api/jacamo/heartbeat")
+async def jacamo_heartbeat(request: Request) -> Dict[str, Any]:
+    data = await request.json()
+    return await scheduler.handle_jacamo_heartbeat(str(data.get("engine", "JaCaMo 1.3.1 JVM")))
+
+
+@app.get("/api/jacamo/wait_tick")
+async def jacamo_wait_tick(last_seq: int = 0) -> Dict[str, Any]:
+    return await scheduler.jacamo_bridge.wait_for_tick(last_seq=last_seq, timeout_sec=10.0)
+
+
+@app.post("/api/jacamo/maestro_decision")
+async def jacamo_maestro_decision(request: Request) -> Dict[str, Any]:
+    data = await request.json()
+    scheduler.jacamo_bridge.submit_maestro_decision(data)
+    return {"ok": True}
+
+
+@app.post("/api/jacamo/consult_llm")
+async def jacamo_consult_llm(request: Request) -> Dict[str, Any]:
+    data = await request.json()
+    return await scheduler.consult_llm_for_jacamo(data)
+
+
+@app.post("/api/jacamo/musician_decision")
+async def jacamo_musician_decision(request: Request) -> Dict[str, Any]:
+    data = await request.json()
+    return await scheduler.process_jacamo_musician_decision(data)
+
+
+# ==================== BROWSER LIVE WEBSOCKET ====================
 
 
 @app.websocket("/ws/orchestra")
@@ -101,6 +137,8 @@ async def orchestra_ws(ws: WebSocket) -> None:
                             "type": "clock_pong",
                             "client_ts": msg.get("client_ts"),
                             "server_elapsed_ms": scheduler.get_status()["elapsed_ms"],
+                            "engine_mode": scheduler.engine_mode,
+                            "jacamo_connected": scheduler.jacamo_bridge.is_connected,
                             "server_wall_ms": round(time.time() * 1000.0, 2),
                         }
                     )

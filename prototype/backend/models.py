@@ -93,6 +93,7 @@ class ActiveNormState(BaseModel):
 
 class MeasureBundle(BaseModel):
     type: str = "measure_bundle"
+    engine_mode: str = "python_mas"  # jacamo_jvm | python_mas
     measure: int
     cycle_measure: int
     bpm: float

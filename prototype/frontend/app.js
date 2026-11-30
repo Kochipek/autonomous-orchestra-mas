@@ -100,6 +100,7 @@ const el = {
 
   syncDot: document.getElementById("syncDot"),
   syncPillText: document.getElementById("syncPillText"),
+  engineModePill: document.getElementById("engineModePill"),
   stageStatusPill: document.getElementById("stageStatusPill"),
   maestroBanner: document.getElementById("maestroBanner"),
   maestroDirectiveText: document.getElementById("maestroDirectiveText"),
@@ -263,14 +264,36 @@ function sendWs(payload) {
   }
 }
 
+function updateEngineBadge(engineMode, jacamoConnected) {
+  if (!el.engineModePill) return;
+  const isJacamo = engineMode === "jacamo_jvm" || jacamoConnected === true;
+  if (isJacamo) {
+    el.engineModePill.textContent = "JaCaMo 1.3.1 JVM";
+    el.engineModePill.className = "pill green";
+    el.engineModePill.title = "Live Jason (.asl) + CArtAgO (.java) + Moise+ (orchestra-os.xml) running on JVM";
+  } else {
+    el.engineModePill.textContent = "Python MAS";
+    el.engineModePill.className = "pill";
+    el.engineModePill.title = "Standalone Python MAS mode (start jacamo/run_jacamo.sh for live JVM)";
+  }
+}
+
 function handleServerMessage(msg) {
   switch (msg.type) {
+    case "engine_status":
+      updateEngineBadge(msg.engine_mode, msg.jacamo_connected);
+      if (msg.jacamo_connected) {
+        showToast("Connected to live JaCaMo 1.3.1 JVM (Jason + CArtAgO + Moise+).");
+      }
+      break;
+
     case "state_snapshot":
       state.running = msg.running;
       state.bpm = msg.bpm;
       state.baseBpm = msg.base_bpm || msg.bpm;
       state.faultedAgents = new Set(msg.faulted_agents || []);
       state.compensationMap = msg.compensation_map || {};
+      updateEngineBadge(msg.engine_mode, msg.jacamo_connected);
       el.bpmSlider.value = Math.round(state.baseBpm);
       el.bpmSliderLabel.textContent = `${Math.round(state.baseBpm)} BPM`;
       el.latencySlider.value = msg.simulated_latency_ms;
@@ -290,12 +313,15 @@ function handleServerMessage(msg) {
       state.crisisActive = false;
       state.playingMeasure = 1;
       state.bufferedMeasure = 1;
+      updateEngineBadge(msg.engine_mode, msg.engine_mode === "jacamo_jvm");
       audio.startSession(msg.pre_roll_ms || 400);
       updatePlayButton();
       syncFaultVisuals();
       el.stageStatusPill.textContent = "Live Performance";
       el.stageStatusPill.className = "pill green";
-      showToast(`Orchestra started — Measure 1 pre-buffered (${msg.pre_roll_ms} ms lead).`);
+      showToast(
+        `Orchestra started on ${msg.engine_mode === "jacamo_jvm" ? "JaCaMo 1.3.1 JVM" : "Python MAS"} — Measure 1 pre-buffered (${msg.pre_roll_ms} ms lead).`
+      );
       break;
 
     case "session_stopped":
@@ -349,6 +375,7 @@ function handleServerMessage(msg) {
     case "clock_pong": {
       const rtt = performance.now() - msg.client_ts;
       state.lastRttMs = rtt;
+      updateEngineBadge(msg.engine_mode, msg.jacamo_connected);
       if (state.running && msg.server_elapsed_ms > 0) {
         const estServer = msg.server_elapsed_ms + rtt / 2.0;
         state.lastDriftMs = audio.getElapsedMs() - estServer;

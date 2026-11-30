@@ -1,34 +1,96 @@
-// Jason (AgentSpeak) — Maestro (Conductor) BDI Ajanı
-// Rol: conductor | Görev: sync_tempo, dynamic_expression, compensate_failure
+// Jason (AgentSpeak) — MaestroAgent (Role: Conductor · OrchestraGroup)
+// Runs live inside JaCaMo 1.3.1 JVM with CArtAgO Artifacts & Moise+ Organisation
 
-conductor_mood(serene).
-current_bpm(72).
+{ include("lib/common-cartago.asl") }
+{ include("lib/common-moise.asl") }
+{ include("lib/org-obedient.asl") }
 
-+tick(Measure, BPM) : true
-    <- ?acoustic_summary(Measure - 1, Violin1Vol, Violin2Vol, PianoVol, CelloVol);
-       !check_crisis(Measure, Violin1Vol, BPM);
-       !evaluate_expression(Measure, Violin1Vol, PianoVol, CelloVol).
+!init_maestro.
 
-+!check_crisis(Measure, 0, BPM) : not crisis_active
-    <- +crisis_active;
-       NewBPM = math.round(BPM * 0.96);
-       .print("[Maestro] KRİZ ALGILANDI (Ölçü ", Measure, "): 1. Keman sustu! Tempo %4 düşürülüyor -> ", NewBPM, " BPM.");
-       set_tempo(NewBPM);
-       publish_directive(Measure, compensate_failure, "1. Keman sustu! Piyano sağ el ana melodiyi devralsın, tempo %4 düşürüldü.");
-       .broadcast(tell, obligation(compensate_failure, Measure)).
++!init_maestro
+    <- .print("[MaestroAgent/Jason] Ready on JaCaMo 1.3.1 JVM (Role: conductor).").
 
-+!check_crisis(Measure, Vol, BPM) : Vol > 0 & crisis_active
-    <- -crisis_active;
-       ?initial_bpm(BaseBPM);
-       set_tempo(BaseBPM);
-       publish_directive(Measure, normal, "1. Keman geri döndü, normal partisyona dönülüyor.");
-       .broadcast(untell, obligation(compensate_failure, _)).
+// Moise+ perform_piece scheme goals for m_conduct mission
++!sync_tempo         <- .print("[MaestroAgent/Moise+] Fulfilled scheme goal: sync_tempo").
++!dynamic_expression <- .print("[MaestroAgent/Moise+] Fulfilled scheme goal: dynamic_expression").
++!compensate_failure <- .print("[MaestroAgent/Moise+] Fulfilled scheme goal: compensate_failure").
++!execute_concert    <- .print("[MaestroAgent/Moise+] Fulfilled scheme goal: execute_concert").
 
-+!check_crisis(_, _, _) <- true.
+// React automatically when CArtAgO MetronomeArtifact updates observable property tick/9
++tick(Seq, Measure, Bpm, BaseBpm, DeadlineMs, Harmony, IsCadenza, ForcedDir, FaultedCsv)
+    : Seq > 0 & Measure > 0
+    <- !maybe_reset(Measure);
+       ?acoustic_levels(_, V1, V2, P, C);
+       compute_compensation_plan(Measure, V1, V2, P, C, FaultedCsv, CompPlan, SilentCount, SilentCsv);
+       !deliberate_and_publish(
+           Seq, Measure, BaseBpm, DeadlineMs, Harmony, IsCadenza, ForcedDir, FaultedCsv,
+           V1, V2, P, C, CompPlan, SilentCount, SilentCsv
+       ).
 
-+!evaluate_expression(Measure, V1, P, C) : (Measure mod 8) == 0
-    <- publish_directive(Measure, crescendo, "Gerilimi artır, dramatik ve tutkulu bir geçiş yap.");
-       .broadcast(tell, dynamic_directive(crescendo, Measure)).
++!maybe_reset(1)
+    <- reset_hall_levels.
++!maybe_reset(_) <- true.
 
-+!evaluate_expression(Measure, V1, P, C) : true
-    <- publish_directive(Measure, steady, "Dengeli ve akıcı barok ifadeyi koru.").
+// CASE 1: Crisis detected in AcousticSpaceArtifact (1 silent instrument -> -4% tempo)
++!deliberate_and_publish(
+    Seq, Measure, BaseBpm, DeadlineMs, Harmony, IsCadenza, _, FaultedCsv,
+    _, _, _, _, CompPlan, 1, SilentCsv
+)
+    <- TargetBpm = math.round(BaseBpm * 0.96 * 10) / 10;
+       set_tempo(TargetBpm);
+       .concat("Crisis Recovery (", SilentCsv, " silent in AcousticSpaceArtifact): Moise+ compensate_failure [", CompPlan, "]. Tempo ", TargetBpm, " BPM.", Dir);
+       .concat("[Jason BDI MaestroAgent] Perceived velocity=0 for ", SilentCsv, " via CArtAgO AcousticSpaceArtifact; activated compensate_failure (", CompPlan, ") and reduced MetronomeArtifact by 4% to ", TargetBpm, " BPM.", Reason);
+       .print("[MaestroAgent/Jason] M", Measure, " CRISIS -> ", CompPlan, " @ ", TargetBpm, " BPM");
+       publish_maestro_decision(Seq, Measure, "crisis_recovery", Dir, TargetBpm, "true", CompPlan, Reason, Harmony, IsCadenza, FaultedCsv, DeadlineMs, 18.0).
+
+// CASE 2: Multi-instrument crisis (2+ silent instruments -> -7% tempo)
++!deliberate_and_publish(
+    Seq, Measure, BaseBpm, DeadlineMs, Harmony, IsCadenza, _, FaultedCsv,
+    _, _, _, _, CompPlan, SilentCount, SilentCsv
+) : SilentCount >= 2
+    <- TargetBpm = math.round(BaseBpm * 0.93 * 10) / 10;
+       set_tempo(TargetBpm);
+       .concat("Multi-Agent Crisis (", SilentCsv, " silent): Moise+ compensate_failure [", CompPlan, "]. Tempo ", TargetBpm, " BPM.", Dir);
+       .concat("[Jason BDI MaestroAgent] Perceived ", SilentCount, " silent agents (", SilentCsv, ") in AcousticSpaceArtifact; dynamic compensation plan [", CompPlan, "] at ", TargetBpm, " BPM (-7%).", Reason);
+       .print("[MaestroAgent/Jason] M", Measure, " MULTI-CRISIS -> ", CompPlan, " @ ", TargetBpm, " BPM");
+       publish_maestro_decision(Seq, Measure, "crisis_recovery", Dir, TargetBpm, "true", CompPlan, Reason, Harmony, IsCadenza, FaultedCsv, DeadlineMs, 18.0).
+
+// CASE 3: Healthy ensemble — evaluate Moise+ directives & musical structure
++!deliberate_and_publish(
+    Seq, Measure, BaseBpm, DeadlineMs, Harmony, IsCadenza, ForcedDir, FaultedCsv,
+    V1, V2, P, C, _, 0, _
+)
+    <- set_tempo(BaseBpm);
+       CycleM = ((Measure - 1) mod 16) + 1;
+       !choose_expression(CycleM, IsCadenza, ForcedDir, V1, V2, P, C, Mood, Dir, Reason);
+       publish_maestro_decision(Seq, Measure, Mood, Dir, BaseBpm, "false", "", Reason, Harmony, IsCadenza, FaultedCsv, DeadlineMs, 16.0).
+
++!choose_expression(_, _, "crescendo", _, _, _, _, "crescendo",
+    "Crescendo obligation: increase velocity by at least +15 over 2 measures.",
+    "[Jason BDI MaestroAgent] Enforcing Moise+ crescendo obligation (+15 velocity).").
+
++!choose_expression(_, _, "diminuendo", _, _, _, _, "diminuendo",
+    "Diminuendo obligation: taper dynamics smoothly over 2 measures.",
+    "[Jason BDI MaestroAgent] Enforcing Moise+ diminuendo obligation.").
+
++!choose_expression(_, _, "dramatic", _, _, _, _, "dramatic",
+    "Build dramatic tension with passionate articulation and heightened dynamics.",
+    "[Jason BDI MaestroAgent] Issued dramatic expression directive.").
+
++!choose_expression(_, "true", _, _, _, _, _, "cadenza",
+    "Cadenza window open: Concertmaster (Violin1Agent) permitted to add ornamentations.",
+    "[Jason BDI MaestroAgent] Moise+ n_cadenza_perm permission active for Concertmaster.").
+
++!choose_expression(8, _, _, _, _, _, _, "crescendo",
+    "Measure 8 transition: begin 2-measure crescendo (+15 velocity obligation).",
+    "[Jason BDI MaestroAgent] Triggered scheduled variation transition crescendo.").
+
++!choose_expression(CycleM, _, _, _, _, _, _, "dramatic",
+    "Climax variation: dramatic and expressive baroque phrasing.",
+    "[Jason BDI MaestroAgent] Climax variation (Measures 13-14) dramatic cue.")
+    : CycleM == 13 | CycleM == 14.
+
++!choose_expression(_, _, _, V1, V2, P, C, "serene",
+    "Maintain steady baroque phrasing and ensemble balance.",
+    Reason)
+    <- .concat("[Jason BDI MaestroAgent] AcousticSpaceArtifact balanced (V1:", V1, ", V2:", V2, ", P:", P, ", C:", C, ").", Reason).

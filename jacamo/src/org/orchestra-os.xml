@@ -1,63 +1,63 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
-  Moise+ Organizasyon Spesifikasyonu: Otonom Klasik Müzik Orkestrası
-  Yapısal (Structural), İşlevsel (Functional) ve Normatif (Normative) boyutlar
+  Moise+ 1.1 Organisational Specification — Autonomous Classical Orchestra
+  Validates strictly against JaCaMo 1.3.1 / Moise+ XSD
 -->
 <organisational-specification
     id="autonomous_orchestra_os"
-    os-version="1.0"
+    os-version="1.1"
     xmlns="http://moise.sourceforge.net/os"
-    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+    xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:schemaLocation="http://moise.sourceforge.net/os https://moise-lang.github.io/xml/os.xsd">
 
-    <!-- 1. YAPISAL BOYUT (Structural Specification) -->
+    <!-- 1. STRUCTURAL SPECIFICATION -->
     <structural-specification>
         <role-definitions>
-            <role id="musician" abstract="true" />
+            <role id="musician" />
             <role id="conductor">       <extends role="musician" /> </role>
             <role id="concertmaster">   <extends role="musician" /> </role>
             <role id="section_leader">  <extends role="musician" /> </role>
             <role id="instrumentalist"> <extends role="musician" /> </role>
-            <role id="soloist">         <extends role="musician" /> </role>
         </role-definitions>
 
-        <group-specification id="OrchestraGroup">
+        <group-specification id="orchestra_group">
             <roles>
                 <role id="conductor" min="1" max="1" />
             </roles>
+            <links>
+                <link from="conductor"      to="musician"        type="authority"     scope="inter-group" bi-dir="false" />
+                <link from="concertmaster"  to="instrumentalist" type="communication" scope="intra-group" bi-dir="true" />
+                <link from="section_leader" to="section_leader"  type="acquaintance"  scope="inter-group" bi-dir="true" />
+            </links>
             <subgroups>
-                <group-specification id="StringsGroup" min="1" max="1">
+                <group-specification id="strings_group" min="1" max="1">
                     <roles>
                         <role id="concertmaster"   min="1" max="1" />
                         <role id="section_leader"  min="1" max="2" />
                         <role id="instrumentalist" min="1" max="4" />
                     </roles>
                 </group-specification>
-                <group-specification id="HarmonyKeysGroup" min="1" max="1">
+                <group-specification id="harmony_keys_group" min="1" max="1">
                     <roles>
                         <role id="section_leader"  min="1" max="1" />
                         <role id="instrumentalist" min="0" max="2" />
                     </roles>
                 </group-specification>
             </subgroups>
-            <links>
-                <link from="conductor" to="musician" type="authority" scope="inter-group" bi-dir="false" />
-                <link from="concertmaster" to="instrumentalist" type="communication" scope="intra-group" bi-dir="true" />
-                <link from="section_leader" to="section_leader" type="acquaintance" scope="inter-group" bi-dir="true" />
-            </links>
         </group-specification>
     </structural-specification>
 
-    <!-- 2. İŞLEVSEL BOYUT (Functional Specification) -->
+    <!-- 2. FUNCTIONAL SPECIFICATION -->
     <functional-specification>
         <scheme id="perform_piece">
             <goal id="execute_concert">
                 <plan operator="parallel">
-                    <goal id="sync_tempo"          ds="Ortak metronom ve tempo senkronizasyonunu sağla" />
-                    <goal id="play_theme"          ds="Ana temayı ve kanonik melodiyi icra et" />
-                    <goal id="provide_bass"        ds="Ostinato bas temelini ve armonik iskeleti koru" />
-                    <goal id="dynamic_expression"  ds="Maestro direktiflerine göre dinamik değişim uygula" />
-                    <goal id="cadenza_ornament"    ds="Doğaçlama ölçülerinde süsleme notaları ekle" />
-                    <goal id="compensate_failure"  ds="Bir enstrüman sustuğunda ana melodiyi devral ve tempoyu dengele" />
+                    <goal id="sync_tempo"         ds="Synchronize Look-Ahead measure timing via MetronomeArtifact" />
+                    <goal id="play_theme"         ds="Perform lead melody and canonic counterpoint" />
+                    <goal id="provide_bass"       ds="Maintain Canon in D ostinato ground bass and harmonic bed" />
+                    <goal id="dynamic_expression" ds="Follow MaestroAgent dynamic obligations (crescendo/diminuendo)" />
+                    <goal id="cadenza_ornament"   ds="Add HarmonyGuardian-validated ornamentations during Cadenza" />
+                    <goal id="compensate_failure" ds="Autonomously cover silent peer voices detected in AcousticSpaceArtifact" />
                 </plan>
             </goal>
 
@@ -67,40 +67,26 @@
                 <goal id="compensate_failure" />
             </mission>
             <mission id="m_lead_melody" min="1" max="1">
-                <goal id="sync_tempo" />
                 <goal id="play_theme" />
                 <goal id="cadenza_ornament" />
             </mission>
-            <mission id="m_harmony_and_backup" min="1" max="2">
-                <goal id="sync_tempo" />
+            <mission id="m_harmony_and_backup" min="1" max="3">
                 <goal id="provide_bass" />
                 <goal id="compensate_failure" />
             </mission>
             <mission id="m_bass_foundation" min="1" max="2">
-                <goal id="sync_tempo" />
                 <goal id="provide_bass" />
             </mission>
         </scheme>
     </functional-specification>
 
-    <!-- 3. NORMATİF BOYUT (Normative Specification) -->
+    <!-- 3. NORMATIVE SPECIFICATION -->
     <normative-specification>
-        <!-- Zorunluluklar (Obligations) -->
-        <norm id="n_sync_all"        type="obligation" role="musician"        mission="m_bass_foundation"    time-constraint="1 measure" />
-        <norm id="n_conduct"         type="obligation" role="conductor"       mission="m_conduct" />
-        <norm id="n_lead_melody"     type="obligation" role="concertmaster"   mission="m_lead_melody" />
-        <norm id="n_crescendo_obey"  type="obligation" role="musician"        mission="m_harmony_and_backup"
-              condition="dynamic_directive(crescendo)"
-              time-constraint="2 measures" />
-        <norm id="n_crisis_recover"  type="obligation" role="section_leader"  mission="m_harmony_and_backup"
-              condition="acoustic_silence(violin_1)"
-              time-constraint="1 measure" />
-
-        <!-- İzinler (Permissions) -->
-        <norm id="n_cadenza_perm"    type="permission" role="concertmaster"   mission="m_lead_melody"
-              condition="cadenza_measure" />
-        <norm id="n_soloist_perm"    type="permission" role="soloist"         mission="m_lead_melody"
-              condition="cadenza_measure" />
+        <norm id="n_conduct"        type="obligation" role="conductor"       mission="m_conduct"            time-constraint="10 seconds" />
+        <norm id="n_lead_melody"    type="obligation" role="concertmaster"   mission="m_lead_melody"        time-constraint="10 seconds" />
+        <norm id="n_harmony_backup" type="obligation" role="section_leader"  mission="m_harmony_and_backup" time-constraint="10 seconds" />
+        <norm id="n_bass_duty"      type="obligation" role="instrumentalist" mission="m_bass_foundation"    time-constraint="10 seconds" />
+        <norm id="n_cadenza_perm"   type="permission" role="concertmaster"   mission="m_lead_melody" />
     </normative-specification>
 
 </organisational-specification>
