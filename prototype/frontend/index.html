@@ -1,0 +1,548 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Autonomous Classical Orchestra — MAS Live Sync Prototype</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- TOP STUDIO BAR -->
+    <header class="topbar">
+      <div class="brand-group">
+        <button id="btnStartStop" class="btn-play">
+          <svg id="playIconSvg" width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+            <path d="M3.5 2.5l10 5.5-10 5.5V2.5z" />
+          </svg>
+          <span id="playBtnText">Start</span>
+        </button>
+
+        <div class="piece-title">
+          <h1 class="serif">Canon in D <span style="font-weight:400; color:var(--muted); font-size:0.95rem;">— J. Pachelbel</span></h1>
+          <div class="piece-sub">Autonomous Multi-Agent Orchestra · JaCaMo (BDI · CArtAgO · Moise+)</div>
+        </div>
+      </div>
+
+      <!-- CENTER: CArtAgO MetronomeArtifact & SheetMusicArtifact -->
+      <div class="metronome-strip">
+        <div class="metro-item" title="CArtAgO MetronomeArtifact">
+          <span class="metro-label">MetronomeArtifact</span>
+          <span id="kpiPlayingMeasure" class="metro-value mono">M—</span>
+          <span id="kpiCycleText" class="mono" style="font-size:0.74rem; color:var(--muted);">(0/16)</span>
+        </div>
+
+        <div class="metro-divider"></div>
+
+        <div class="metro-item">
+          <div class="beat-pips" aria-label="Metronome beats">
+            <span class="beat-pip" id="beatPip0"></span>
+            <span class="beat-pip" id="beatPip1"></span>
+            <span class="beat-pip" id="beatPip2"></span>
+            <span class="beat-pip" id="beatPip3"></span>
+          </div>
+          <span id="kpiBpm" class="metro-value mono">72.0 BPM</span>
+          <span id="kpiCrisisBadge" class="pill red" style="display:none;">Crisis Recovery</span>
+        </div>
+
+        <div class="metro-divider"></div>
+
+        <div class="metro-item" title="CArtAgO SheetMusicArtifact">
+          <span class="metro-label">SheetMusicArtifact</span>
+          <span id="kpiChordText" class="metro-value" style="font-weight:600;">D Major (I) → A Major (V)</span>
+        </div>
+      </div>
+
+      <!-- RIGHT: SYNC STATUS & MASTER VOLUME -->
+      <div class="topbar-right">
+        <div class="sync-pill" id="syncHealthPill" title="LookAheadSyncScheduler headroom and clock drift">
+          <span class="sync-dot" id="syncDot"></span>
+          <span id="syncPillText" class="mono">Connecting...</span>
+        </div>
+
+        <label class="vol-control" title="Master Volume">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon>
+            <path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path>
+          </svg>
+          <input id="volumeSlider" type="range" min="0" max="100" value="78" />
+        </label>
+      </div>
+    </header>
+
+    <div id="toastBanner" class="toast-banner" role="status"></div>
+
+    <!-- 1. MAIN WORKSPACE: CONCERT HALL STAGE + AGENTS & CONTROLS -->
+    <section class="stage-workspace">
+      <!-- LEFT: ILLUSTRATED LIVE CONCERT HALL STAGE -->
+      <div class="panel stage-card-wrap">
+        <div class="panel-header" style="margin-bottom:10px;">
+          <div>
+            <div class="panel-title serif" style="font-size:1.05rem;">Concert Hall Environment (AcousticSpaceArtifact)</div>
+            <div class="panel-sub">Click any instrument agent on stage to inject a fault or repair it live.</div>
+          </div>
+          <span id="stageStatusPill" class="pill">Idle</span>
+        </div>
+
+        <div class="stage-frame">
+          <svg id="concertStageSvg" viewBox="0 0 760 374" xmlns="http://www.w3.org/2000/svg" role="img" aria-label="Live Multi-Agent Chamber Orchestra Stage">
+            <defs>
+              <linearGradient id="hallWall" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#f3ecdf" />
+                <stop offset="100%" stop-color="#e7dcc8" />
+              </linearGradient>
+              <linearGradient id="stageWood" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="#e3cba6" />
+                <stop offset="55%" stop-color="#d4b487" />
+                <stop offset="100%" stop-color="#c39e6d" />
+              </linearGradient>
+              <linearGradient id="violinWood" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#c9743c" />
+                <stop offset="55%" stop-color="#9e4d23" />
+                <stop offset="100%" stop-color="#763415" />
+              </linearGradient>
+              <linearGradient id="celloWood" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#b55d30" />
+                <stop offset="60%" stop-color="#873a1b" />
+                <stop offset="100%" stop-color="#612710" />
+              </linearGradient>
+              <linearGradient id="pianoLid" x1="0" y1="0" x2="1" y2="1">
+                <stop offset="0%" stop-color="#3a332d" />
+                <stop offset="100%" stop-color="#1e1a17" />
+              </linearGradient>
+              <radialGradient id="warmSpot" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="#fff4d6" stop-opacity="0.92" />
+                <stop offset="60%" stop-color="#f5d593" stop-opacity="0.32" />
+                <stop offset="100%" stop-color="#f5d593" stop-opacity="0" />
+              </radialGradient>
+              <radialGradient id="compSpot" cx="50%" cy="50%" r="50%">
+                <stop offset="0%" stop-color="#dceefa" stop-opacity="0.92" />
+                <stop offset="65%" stop-color="#6ba4d4" stop-opacity="0.28" />
+                <stop offset="100%" stop-color="#6ba4d4" stop-opacity="0" />
+              </radialGradient>
+              <marker id="compArrow" viewBox="0 0 10 10" refX="7" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
+                <path d="M 1 1 L 8 5 L 1 9 z" fill="#8b2635" />
+              </marker>
+            </defs>
+
+            <!-- Acoustic wood-paneled backdrop -->
+            <rect x="0" y="0" width="760" height="374" fill="url(#hallWall)" />
+            <g stroke="#dccfb9" stroke-width="1" opacity="0.75">
+              <line x1="64" y1="0" x2="64" y2="210" />
+              <line x1="128" y1="0" x2="128" y2="210" />
+              <line x1="192" y1="0" x2="192" y2="210" />
+              <line x1="256" y1="0" x2="256" y2="210" />
+              <line x1="320" y1="0" x2="320" y2="210" />
+              <line x1="380" y1="0" x2="380" y2="210" />
+              <line x1="440" y1="0" x2="440" y2="210" />
+              <line x1="504" y1="0" x2="504" y2="210" />
+              <line x1="568" y1="0" x2="568" y2="210" />
+              <line x1="632" y1="0" x2="632" y2="210" />
+              <line x1="696" y1="0" x2="696" y2="210" />
+            </g>
+
+            <!-- Hall arch -->
+            <path d="M 40 205 Q 380 42 720 205" fill="none" stroke="#d7c7ad" stroke-width="2" />
+            <path d="M 75 205 Q 380 68 685 205" fill="none" stroke="#e2d5bf" stroke-width="1.2" />
+
+            <!-- Subtle CArtAgO Workspace Header on wall -->
+            <text x="380" y="28" text-anchor="middle" font-size="10.5" font-weight="600" letter-spacing="0.08em" fill="#8c8172">
+              CARTAGO WORKSPACE · CONCERT_HALL
+            </text>
+
+            <!-- Curved oak stage floor -->
+            <ellipse cx="380" cy="276" rx="355" ry="128" fill="url(#stageWood)" stroke="#c29f71" stroke-width="1.5" />
+            <g stroke="#bd9969" stroke-width="1" opacity="0.38">
+              <path d="M 62 236 Q 380 179 698 236" fill="none" />
+              <path d="M 42 276 Q 380 222 718 276" fill="none" />
+              <path d="M 65 318 Q 380 268 695 318" fill="none" />
+            </g>
+
+            <!-- Warm stage spotlights -->
+            <circle id="glow-piano" cx="176" cy="146" r="78" fill="url(#warmSpot)" opacity="0.18" />
+            <circle id="glow-cello" cx="584" cy="148" r="76" fill="url(#warmSpot)" opacity="0.18" />
+            <circle id="glow-violin_1" cx="164" cy="260" r="68" fill="url(#warmSpot)" opacity="0.18" />
+            <circle id="glow-violin_2" cx="596" cy="260" r="68" fill="url(#warmSpot)" opacity="0.18" />
+            <circle id="glow-maestro" cx="380" cy="266" r="64" fill="url(#warmSpot)" opacity="0.22" />
+
+            <!-- Dynamic Moise+ compensate_failure arcs -->
+            <g id="stageCompArcs"></g>
+
+            <!-- ========== 1. PianoAgent (Back-Left) ========== -->
+            <g id="stage-piano" class="stage-inst-group" data-stage-agent="piano" transform="translate(176, 146)">
+              <ellipse class="inst-hover-ring" cx="0" cy="24" rx="68" ry="26" fill="none" stroke="#2b5f8a" stroke-width="2" stroke-dasharray="4 3" />
+              <ellipse cx="0" cy="36" rx="56" ry="14" fill="#8f6c43" opacity="0.25" />
+              <rect x="-42" y="16" width="5" height="22" rx="2" fill="#231e1b" />
+              <rect x="35" y="16" width="5" height="22" rx="2" fill="#231e1b" />
+              <rect x="4" y="18" width="4.5" height="20" rx="2" fill="#2d2723" />
+              <path d="M -48 16 L -48 -14 C -48 -38, -12 -46, 18 -34 C 42 -24, 52 -6, 48 16 Z" fill="url(#pianoLid)" stroke="#161311" stroke-width="1.4" />
+              <path d="M -38 -12 C -26 -30, 8 -32, 34 -14 L 30 2 L -38 2 Z" fill="#cfa052" opacity="0.88" />
+              <g stroke="#8e6522" stroke-width="0.9" opacity="0.7">
+                <line x1="-26" y1="-20" x2="18" y2="-1" />
+                <line x1="-18" y1="-23" x2="23" y2="-3" />
+                <line x1="-9" y1="-24" x2="27" y2="-6" />
+                <line x1="2" y1="-22" x2="30" y2="-10" />
+              </g>
+              <line x1="22" y1="-27" x2="28" y2="2" stroke="#b07d2b" stroke-width="2" />
+              <rect x="-44" y="4" width="76" height="14" rx="2" fill="#fbf9f4" stroke="#24201c" stroke-width="1.3" />
+              <g fill="#221e1b">
+                <rect x="-37" y="4" width="4" height="8.5" rx="0.8" />
+                <rect x="-30" y="4" width="4" height="8.5" rx="0.8" />
+                <rect x="-19" y="4" width="4" height="8.5" rx="0.8" />
+                <rect x="-12" y="4" width="4" height="8.5" rx="0.8" />
+                <rect x="-5" y="4" width="4" height="8.5" rx="0.8" />
+                <rect x="6" y="4" width="4" height="8.5" rx="0.8" />
+                <rect x="13" y="4" width="4" height="8.5" rx="0.8" />
+                <rect x="24" y="4" width="4" height="8.5" rx="0.8" />
+              </g>
+              <rect id="pianoKeyGlow" x="-42" y="13" width="72" height="4" rx="1" fill="#b07d2b" opacity="0" />
+              <g id="fault-piano" style="display:none;">
+                <circle cx="0" cy="-4" r="18" fill="#8b2635" opacity="0.92" />
+                <path d="M -7 -11 L 7 3 M 7 -11 L -7 3" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" />
+              </g>
+              <rect x="-62" y="44" width="124" height="23" rx="11.5" fill="#ffffff" stroke="#d9d0c0" />
+              <text x="0" y="59" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e1c19">PianoAgent</text>
+              <text id="stageBadge-piano" x="0" y="79" text-anchor="middle" font-size="9.5" font-weight="600" fill="#2b5f8a">SectionLeader · Harmony</text>
+            </g>
+
+            <!-- ========== 2. CelloAgent (Back-Right) ========== -->
+            <g id="stage-cello" class="stage-inst-group" data-stage-agent="cello" transform="translate(584, 148)">
+              <ellipse class="inst-hover-ring" cx="0" cy="24" rx="58" ry="26" fill="none" stroke="#6b4682" stroke-width="2" stroke-dasharray="4 3" />
+              <ellipse cx="0" cy="40" rx="34" ry="11" fill="#8f6c43" opacity="0.25" />
+              <line x1="0" y1="24" x2="0" y2="41" stroke="#6d6a65" stroke-width="2.2" stroke-linecap="round" />
+              <path d="M 0 -30 C 16 -30, 22 -16, 15 -4 C 26 4, 27 26, 0 26 C -27 26, -26 4, -15 -4 C -22 -16, -16 -30, 0 -30 Z"
+                    fill="url(#celloWood)" stroke="#501f0c" stroke-width="1.4" />
+              <rect x="-3.2" y="-60" width="6.4" height="44" rx="2" fill="#28221e" />
+              <circle cx="0" cy="-63" r="4.5" fill="#7c3618" stroke="#501f0c" stroke-width="1.2" />
+              <path d="M -9 0 Q -12 8 -8 13" fill="none" stroke="#361608" stroke-width="1.4" stroke-linecap="round" />
+              <path d="M 9 0 Q 12 8 8 13" fill="none" stroke="#361608" stroke-width="1.4" stroke-linecap="round" />
+              <rect x="-6.5" y="4" width="13" height="2.6" rx="1" fill="#e8cfa4" />
+              <path d="M -3.5 15 L 3.5 15 L 2 24 L -2 24 Z" fill="#231e1b" />
+              <g stroke="#ebd9bc" stroke-width="0.65" opacity="0.85">
+                <line x1="-2" y1="-56" x2="-2" y2="15" />
+                <line x1="0" y1="-56" x2="0" y2="15" />
+                <line x1="2" y1="-56" x2="2" y2="15" />
+              </g>
+              <g id="bow-cello">
+                <line x1="-38" y1="6" x2="40" y2="-1" stroke="#6c3919" stroke-width="2.4" stroke-linecap="round" />
+                <line x1="-36" y1="8.2" x2="38" y2="1.2" stroke="#f7efe0" stroke-width="1.1" />
+              </g>
+              <g id="fault-cello" style="display:none;">
+                <circle cx="0" cy="0" r="18" fill="#8b2635" opacity="0.92" />
+                <path d="M -7 -7 L 7 7 M 7 -7 L -7 7" stroke="#ffffff" stroke-width="2.6" stroke-linecap="round" />
+              </g>
+              <rect x="-58" y="44" width="116" height="23" rx="11.5" fill="#ffffff" stroke="#d9d0c0" />
+              <text x="0" y="59" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e1c19">CelloAgent</text>
+              <text id="stageBadge-cello" x="0" y="79" text-anchor="middle" font-size="9.5" font-weight="600" fill="#6b4682">Instrumentalist · Bass</text>
+            </g>
+
+            <!-- ========== 3. Violin1Agent (Front-Left) ========== -->
+            <g id="stage-violin_1" class="stage-inst-group" data-stage-agent="violin_1" transform="translate(164, 260)">
+              <ellipse class="inst-hover-ring" cx="0" cy="14" rx="58" ry="26" fill="none" stroke="#b07424" stroke-width="2" stroke-dasharray="4 3" />
+              <ellipse cx="0" cy="30" rx="38" ry="11" fill="#8f6c43" opacity="0.26" />
+              <g transform="rotate(24)">
+                <path d="M 0 -24 C 12 -24, 16 -13, 11 -3 C 19 3, 20 20, 0 20 C -20 20, -19 3, -11 -3 C -16 -13, -12 -24, 0 -24 Z"
+                      fill="url(#violinWood)" stroke="#622b11" stroke-width="1.3" />
+                <rect x="-2.4" y="-48" width="4.8" height="35" rx="1.6" fill="#26201c" />
+                <circle cx="0" cy="-50.5" r="3.4" fill="#9a4b22" stroke="#622b11" stroke-width="1" />
+                <path d="M -7 -1 Q -9 5 -6 9" fill="none" stroke="#3c190a" stroke-width="1.2" stroke-linecap="round" />
+                <path d="M 7 -1 Q 9 5 6 9" fill="none" stroke="#3c190a" stroke-width="1.2" stroke-linecap="round" />
+                <rect x="-5" y="3" width="10" height="2" rx="0.8" fill="#ecd5ab" />
+                <ellipse cx="-8" cy="15" rx="6" ry="3.5" fill="#2a231e" />
+                <line x1="-1.2" y1="-44" x2="-1.2" y2="12" stroke="#f0dfc0" stroke-width="0.6" />
+                <line x1="1.2" y1="-44" x2="1.2" y2="12" stroke="#f0dfc0" stroke-width="0.6" />
+                <g id="bow-violin_1">
+                  <line x1="-32" y1="2" x2="34" y2="-2" stroke="#753d1b" stroke-width="2" stroke-linecap="round" />
+                  <line x1="-30" y1="4" x2="32" y2="0" stroke="#faf3e6" stroke-width="1" />
+                </g>
+              </g>
+              <g id="fault-violin_1" style="display:none;">
+                <circle cx="0" cy="-2" r="17" fill="#8b2635" opacity="0.92" />
+                <path d="M -6.5 -8.5 L 6.5 4.5 M 6.5 -8.5 L -6.5 4.5" stroke="#ffffff" stroke-width="2.5" stroke-linecap="round" />
+              </g>
+              <rect x="-64" y="36" width="128" height="23" rx="11.5" fill="#ffffff" stroke="#d9d0c0" />
+              <text x="0" y="51" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e1c19">Violin1Agent</text>
+              <text id="stageBadge-violin_1" x="0" y="71" text-anchor="middle" font-size="9.5" font-weight="600" fill="#b07424">Concertmaster · Lead</text>
+            </g>
+
+            <!-- ========== 4. Violin2Agent (Front-Right) ========== -->
+            <g id="stage-violin_2" class="stage-inst-group" data-stage-agent="violin_2" transform="translate(596, 260)">
+              <ellipse class="inst-hover-ring" cx="0" cy="14" rx="58" ry="26" fill="none" stroke="#b84a5b" stroke-width="2" stroke-dasharray="4 3" />
+              <ellipse cx="0" cy="30" rx="38" ry="11" fill="#8f6c43" opacity="0.26" />
+              <g transform="rotate(-24)">
+                <path d="M 0 -24 C 12 -24, 16 -13, 11 -3 C 19 3, 20 20, 0 20 C -20 20, -19 3, -11 -3 C -16 -13, -12 -24, 0 -24 Z"
+                      fill="url(#violinWood)" stroke="#622b11" stroke-width="1.3" />
+                <rect x="-2.4" y="-48" width="4.8" height="35" rx="1.6" fill="#26201c" />
+                <circle cx="0" cy="-50.5" r="3.4" fill="#9a4b22" stroke="#622b11" stroke-width="1" />
+                <path d="M -7 -1 Q -9 5 -6 9" fill="none" stroke="#3c190a" stroke-width="1.2" stroke-linecap="round" />
+                <path d="M 7 -1 Q 9 5 6 9" fill="none" stroke="#3c190a" stroke-width="1.2" stroke-linecap="round" />
+                <rect x="-5" y="3" width="10" height="2" rx="0.8" fill="#ecd5ab" />
+                <ellipse cx="8" cy="15" rx="6" ry="3.5" fill="#2a231e" />
+                <line x1="-1.2" y1="-44" x2="-1.2" y2="12" stroke="#f0dfc0" stroke-width="0.6" />
+                <line x1="1.2" y1="-44" x2="1.2" y2="12" stroke="#f0dfc0" stroke-width="0.6" />
+                <g id="bow-violin_2">
+                  <line x1="-32" y1="2" x2="34" y2="-2" stroke="#753d1b" stroke-width="2" stroke-linecap="round" />
+                  <line x1="-30" y1="4" x2="32" y2="0" stroke="#faf3e6" stroke-width="1" />
+                </g>
+              </g>
+              <g id="fault-violin_2" style="display:none;">
+                <circle cx="0" cy="-2" r="17" fill="#8b2635" opacity="0.92" />
+                <path d="M -6.5 -8.5 L 6.5 4.5 M 6.5 -8.5 L -6.5 4.5" stroke="#ffffff" stroke-width="2.5" stroke-linecap="round" />
+              </g>
+              <rect x="-64" y="36" width="128" height="23" rx="11.5" fill="#ffffff" stroke="#d9d0c0" />
+              <text x="0" y="51" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e1c19">Violin2Agent</text>
+              <text id="stageBadge-violin_2" x="0" y="71" text-anchor="middle" font-size="9.5" font-weight="600" fill="#b84a5b">SectionLeader · Canon</text>
+            </g>
+
+            <!-- ========== 5. MaestroAgent (Front-Center Podium) ========== -->
+            <g id="stage-maestro" transform="translate(380, 270)">
+              <ellipse cx="0" cy="34" rx="58" ry="14" fill="#7d5c36" opacity="0.28" />
+              <rect x="-46" y="18" width="92" height="16" rx="4" fill="#6f4325" stroke="#4f2d16" stroke-width="1.3" />
+              <rect x="-42" y="13" width="84" height="7" rx="3" fill="#8c5733" />
+              <line x1="0" y1="-22" x2="0" y2="14" stroke="#2c2724" stroke-width="3" />
+              <path d="M -14 14 L 0 9 L 14 14" fill="none" stroke="#2c2724" stroke-width="2.4" stroke-linecap="round" />
+              <path d="M -25 -34 L 0 -30 L 25 -34 L 22 -14 L 0 -10 L -22 -14 Z" fill="#fffdf8" stroke="#c8beab" stroke-width="1.3" />
+              <line x1="0" y1="-30" x2="0" y2="-10" stroke="#d4cab6" stroke-width="1" />
+              <g stroke="#b7ad9a" stroke-width="0.8">
+                <line x1="-19" y1="-26" x2="-4" y2="-24" />
+                <line x1="-18" y1="-21" x2="-4" y2="-19" />
+                <line x1="4" y1="-24" x2="19" y2="-26" />
+                <line x1="4" y1="-19" x2="18" y2="-21" />
+              </g>
+              <g id="maestroBatonGroup" transform="translate(0, -48)">
+                <circle cx="0" cy="0" r="3.2" fill="#8b2635" />
+                <line id="maestroBatonStick" x1="0" y1="0" x2="28" y2="-26" stroke="#2a241f" stroke-width="2.4" stroke-linecap="round" />
+                <circle id="maestroBatonTip" cx="28" cy="-26" r="2.6" fill="#b07d2b" />
+              </g>
+              <rect x="-60" y="42" width="120" height="23" rx="11.5" fill="#8b2635" />
+              <text x="0" y="57" text-anchor="middle" font-size="10.5" font-weight="700" fill="#ffffff">MaestroAgent</text>
+              <text x="0" y="77" text-anchor="middle" font-size="9.5" font-weight="600" fill="#6f4325">Conductor · Moise+ Lead</text>
+            </g>
+
+            <!-- Floating live notes -->
+            <g id="stageNotesLayer" pointer-events="none"></g>
+          </svg>
+        </div>
+
+        <!-- MaestroAgent Broadcast Banner -->
+        <div id="maestroBanner" class="maestro-banner">
+          <div>
+            <strong>MaestroAgent Directive:</strong>
+            <span id="maestroDirectiveText">Ready to begin performance.</span>
+          </div>
+          <span id="maestroMoodPill" class="pill brass">serene</span>
+        </div>
+      </div>
+
+      <!-- RIGHT: BDI AGENTS MIXER & ARTIFACT / MOISE+ CONTROLS -->
+      <div class="desk-stack">
+        <div class="panel">
+          <div class="panel-header" style="margin-bottom:10px;">
+            <div>
+              <div class="panel-title">BDI Musician Agents &amp; AcousticSpaceArtifact</div>
+              <div class="panel-sub">Inject faults on any agent to trigger autonomous Moise+ compensation.</div>
+            </div>
+            <button id="btnHealAll" class="btn-icon" style="display:none; border-color:var(--forest); color:var(--forest);">
+              Repair All
+            </button>
+          </div>
+
+          <div class="instrument-list" id="instrumentList">
+            <!-- Populated by JS -->
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-header" style="margin-bottom:12px;">
+            <div class="panel-title">LLMInterpreter, MetronomeArtifact &amp; Moise+ Controls</div>
+          </div>
+
+          <!-- LLMInterpreter Latency -->
+          <div class="control-group">
+            <div class="control-head">
+              <span>LLMInterpreter Latency (Sync Stress Test)</span>
+              <span id="latencyValueLabel" class="mono" style="color:var(--burgundy);">320 ms</span>
+            </div>
+            <div class="slider-line">
+              <span class="slider-bound mono">50ms</span>
+              <input id="latencySlider" type="range" min="50" max="3500" step="50" value="320" />
+              <span class="slider-bound mono">3500ms</span>
+            </div>
+            <div id="latencyStatusNote" class="control-note">
+              Well inside look-ahead window — all BDI agents buffer Measure N+1 with ample headroom.
+            </div>
+          </div>
+
+          <!-- MetronomeArtifact BPM -->
+          <div class="control-group">
+            <div class="control-head">
+              <span>MetronomeArtifact Tempo (BPM)</span>
+              <span id="bpmSliderLabel" class="mono">72 BPM</span>
+            </div>
+            <div class="slider-line">
+              <span class="slider-bound mono">52</span>
+              <input id="bpmSlider" type="range" min="52" max="112" step="2" value="72" />
+              <span class="slider-bound mono">112</span>
+            </div>
+          </div>
+
+          <!-- Moise+ Directives -->
+          <div class="control-group">
+            <div class="control-head">
+              <span>MaestroAgent Directives (Moise+ Norms)</span>
+            </div>
+            <div class="segmented" id="directiveButtons">
+              <button class="seg-btn active" data-directive="normal">Normal</button>
+              <button class="seg-btn" data-directive="crescendo">Crescendo (+15)</button>
+              <button class="seg-btn" data-directive="diminuendo">Diminuendo</button>
+              <button class="seg-btn" data-directive="dramatic">Dramatic</button>
+              <button id="btnCadenza" class="seg-btn" data-directive="cadenza_toggle">Cadenza Perm.</button>
+            </div>
+            <label class="check-label">
+              <input id="chkAutoChaos12" type="checkbox" />
+              <span>Auto-inject Violin1Agent fault at Measure 12 (demo scenario)</span>
+            </label>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- 2. LIVE SYNCHRONIZATION & SCORE STREAM -->
+    <section class="sync-section">
+      <!-- LEFT: LOOK-AHEAD SYNC SCHEDULER -->
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <div class="panel-title">LookAheadSyncScheduler (Measure N vs. N+1)</div>
+            <div class="panel-sub">While WebAudioEngine plays Measure N, all 5 BDI agents compute Measure N+1 in parallel.</div>
+          </div>
+          <span id="windowInfoPill" class="pill mono">Window: 3333 ms</span>
+        </div>
+
+        <div class="sync-summary-bars">
+          <div class="sync-bar-row">
+            <div class="sync-bar-title">
+              WebAudioEngine (N)
+              <small id="tlPlayingMeta">Hardware audio clock</small>
+            </div>
+            <div class="bar-track">
+              <div id="playingProgressFill" class="bar-fill-play"></div>
+              <div class="bar-ticks">
+                <span>1</span><span>2</span><span>3</span><span>4</span>
+              </div>
+            </div>
+            <div id="tlPlayingTime" class="mono" style="font-size:0.75rem; text-align:right; color:var(--ink-soft);">0 ms</div>
+          </div>
+
+          <div class="sync-bar-row">
+            <div class="sync-bar-title">
+              Look-Ahead (N+1)
+              <small id="tlLookaheadMeta">Waiting</small>
+            </div>
+            <div class="bar-track">
+              <div id="lookaheadProgressFill" class="bar-fill-look"></div>
+              <div class="bar-ticks">
+                <span>Perceive</span><span>LLM</span><span>Harmony</span><span>Ready</span>
+              </div>
+            </div>
+            <div id="tlLookaheadLead" class="mono" style="font-size:0.75rem; text-align:right; color:var(--forest); font-weight:700;">—</div>
+          </div>
+        </div>
+
+        <div class="wf-list" id="waterfallList">
+          <!-- Populated by JS -->
+        </div>
+
+        <div class="legend-inline">
+          <span><i class="swatch-sq" style="background:#5a8db8"></i>Perceive (Artifacts)</span>
+          <span><i class="swatch-sq" style="background:#7b6699"></i>LLMInterpreter</span>
+          <span><i class="swatch-sq" style="background:#3b8563"></i>HarmonyGuardian</span>
+          <span><i class="swatch-sq" style="background:#c88628"></i>DeadlineGuard Fallback</span>
+          <span><i class="swatch-sq" style="background:var(--burgundy)"></i>Deadline Margin</span>
+        </div>
+      </div>
+
+      <!-- RIGHT: LIVE SCORE ROLL -->
+      <div class="panel">
+        <div class="panel-header">
+          <div>
+            <div class="panel-title">Live Score Stream (SheetMusicArtifact + PriorityQueue)</div>
+            <div class="panel-sub">Red playhead tracks exact audio output; dashed zone ahead shows pre-buffered Measure N+1.</div>
+          </div>
+          <span id="pqCountPill" class="pill mono">PriorityQueue: 0 events</span>
+        </div>
+
+        <div class="canvas-box">
+          <canvas id="pianoRollCanvas"></canvas>
+        </div>
+
+        <div class="legend-inline">
+          <span><i class="swatch-sq" style="background:var(--c-v1)"></i>Violin1Agent</span>
+          <span><i class="swatch-sq" style="background:var(--c-v2)"></i>Violin2Agent</span>
+          <span><i class="swatch-sq" style="background:var(--c-piano)"></i>PianoAgent</span>
+          <span><i class="swatch-sq" style="background:var(--c-cello)"></i>CelloAgent</span>
+          <span><i class="swatch-sq" style="background:var(--forest)"></i>HarmonyGuardian Fix</span>
+        </div>
+      </div>
+    </section>
+
+    <!-- 3. TABBED TECHNICAL INSPECTOR -->
+    <section class="panel">
+      <div class="tabs-bar" role="tablist">
+        <button class="tab-btn active" data-tab="decisions" role="tab">BDI Agent Decisions (LLMInterpreter)</button>
+        <button class="tab-btn" data-tab="org" role="tab">Moise+ Organization &amp; HarmonyGuardian</button>
+        <button class="tab-btn" data-tab="queue" role="tab">PriorityQueue (Timestamped MIDI)</button>
+      </div>
+
+      <div id="tab-decisions" class="tab-pane active">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+          <span class="panel-sub">Structured BDI + LLM reasoning produced by each agent for the look-ahead measure.</span>
+          <span id="decisionsMeasurePill" class="pill mono">Measure —</span>
+        </div>
+        <div class="decisions-grid" id="decisionsGrid">
+          <div class="empty-note">Start the orchestra to inspect live BDI agent decisions.</div>
+        </div>
+      </div>
+
+      <div id="tab-org" class="tab-pane">
+        <div class="org-split">
+          <div>
+            <div style="font-size:0.84rem; font-weight:700; margin-bottom:8px;">Active Moise+ Obligations &amp; Permissions (orchestra-os.xml)</div>
+            <div class="stack-list" id="normsList">
+              <div class="empty-note">No active organizational norms yet.</div>
+            </div>
+          </div>
+          <div>
+            <div style="font-size:0.84rem; font-weight:700; margin-bottom:8px;">HarmonyGuardian Dissonance Corrections</div>
+            <div class="stack-list" id="harmonyLogList">
+              <div class="empty-note">When Cadenza ornamentations clash with the active chord, HarmonyGuardian logs fixes here.</div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div id="tab-queue" class="tab-pane">
+        <div style="overflow-x:auto;">
+          <table class="pq-table mono">
+            <thead>
+              <tr>
+                <th>Timestamp</th>
+                <th>MIDI Ch</th>
+                <th>Agent</th>
+                <th>Note</th>
+                <th>Velocity</th>
+                <th>Tag / Status</th>
+              </tr>
+            </thead>
+            <tbody id="pqTableBody">
+              <tr><td colspan="6" class="empty-note">No MIDI events queued in PriorityQueue yet.</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <script type="module" src="/static/app.js"></script>
+</body>
+</html>

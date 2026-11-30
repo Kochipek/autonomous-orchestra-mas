@@ -1,0 +1,59 @@
+/*
+ * JaCaMo Project Specification: Otonom Klasik Müzik Orkestrası
+ * MAS Bitirme Projesi — Jason + CArtAgO + Moise+
+ */
+
+mas autonomous_orchestra {
+
+    agent maestro : maestro.asl {
+        beliefs: initial_bpm(72), piece("Pachelbel - Canon in D")
+        focus: concert_hall.metronome, concert_hall.sheet_music, concert_hall.acoustic_space
+    }
+
+    agent violin1 : violin1.asl {
+        beliefs: instrument(violin_1), midi_channel(1), current_role(concertmaster)
+        focus: concert_hall.metronome, concert_hall.sheet_music, concert_hall.acoustic_space
+    }
+
+    agent violin2 : violin2.asl {
+        beliefs: instrument(violin_2), midi_channel(3), current_role(section_leader)
+        focus: concert_hall.metronome, concert_hall.sheet_music, concert_hall.acoustic_space
+    }
+
+    agent cello : cello.asl {
+        beliefs: instrument(cello), midi_channel(2), current_role(instrumentalist)
+        focus: concert_hall.metronome, concert_hall.sheet_music, concert_hall.acoustic_space
+    }
+
+    agent piano : piano.asl {
+        beliefs: instrument(piano), midi_channel(0), current_role(section_leader)
+        focus: concert_hall.metronome, concert_hall.sheet_music, concert_hall.acoustic_space
+    }
+
+    workspace concert_hall {
+        artifact metronome      : orchestra.env.MetronomeArtifact(72)
+        artifact sheet_music    : orchestra.env.SheetMusicArtifact("canon_in_d.json")
+        artifact acoustic_space : orchestra.env.AcousticSpaceArtifact()
+    }
+
+    organisation orchestra_org : orchestra-os.xml {
+        group symphony : OrchestraGroup {
+            responsible-for: perf_scheme
+            players: maestro conductor
+
+            group strings : StringsGroup {
+                players: violin1 concertmaster,
+                         violin2 section_leader,
+                         cello   instrumentalist
+            }
+
+            group harmony_keys : HarmonyKeysGroup {
+                players: piano section_leader
+            }
+        }
+
+        scheme perf_scheme : perform_piece {
+            debug
+        }
+    }
+}
