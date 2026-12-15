@@ -10,52 +10,27 @@
   <div class="app-shell">
     <!-- TOP STUDIO BAR -->
     <header class="topbar">
-      <div class="brand-group">
-        <button id="btnStartStop" class="btn-play">
-          <svg id="playIconSvg" width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
-            <path d="M3.5 2.5l10 5.5-10 5.5V2.5z" />
-          </svg>
-          <span id="playBtnText">Start</span>
-        </button>
+      <!-- UPPER ROW 1: START/STOP & PIECE TITLE -->
+      <div class="topbar-row-primary">
+        <div class="brand-group">
+          <button id="btnStartStop" class="btn-play">
+            <svg id="playIconSvg" width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true">
+              <path d="M3.5 2.5l10 5.5-10 5.5V2.5z" />
+            </svg>
+            <span id="playBtnText">Start</span>
+          </button>
 
-        <div class="piece-title">
-          <h1 class="serif">Canon in D <span style="font-weight:400; color:var(--muted); font-size:0.95rem;">— J. Pachelbel</span></h1>
-          <div class="piece-sub">Autonomous Multi-Agent Orchestra · JaCaMo (BDI · CArtAgO · Moise+)</div>
-        </div>
-      </div>
-
-      <!-- CENTER: CArtAgO MetronomeArtifact & SheetMusicArtifact -->
-      <div class="metronome-strip">
-        <div class="metro-item" title="CArtAgO MetronomeArtifact">
-          <span class="metro-label">MetronomeArtifact</span>
-          <span id="kpiPlayingMeasure" class="metro-value mono">M—</span>
-          <span id="kpiCycleText" class="mono" style="font-size:0.74rem; color:var(--muted);">(0/16)</span>
-        </div>
-
-        <div class="metro-divider"></div>
-
-        <div class="metro-item">
-          <div class="beat-pips" aria-label="Metronome beats">
-            <span class="beat-pip" id="beatPip0"></span>
-            <span class="beat-pip" id="beatPip1"></span>
-            <span class="beat-pip" id="beatPip2"></span>
-            <span class="beat-pip" id="beatPip3"></span>
+          <div class="piece-title">
+            <h1 class="serif">Canon in D <span style="font-weight:400; color:var(--muted); font-size:0.95rem;">— J. Pachelbel</span></h1>
+            <div class="piece-sub">Autonomous Multi-Agent Orchestra · JaCaMo (BDI · CArtAgO · Moise+)</div>
           </div>
-          <span id="kpiBpm" class="metro-value mono">72.0 BPM</span>
-          <span id="kpiCrisisBadge" class="pill red" style="display:none;">Crisis Recovery</span>
-        </div>
-
-        <div class="metro-divider"></div>
-
-        <div class="metro-item" title="CArtAgO SheetMusicArtifact">
-          <span class="metro-label">SheetMusicArtifact</span>
-          <span id="kpiChordText" class="metro-value" style="font-weight:600;">D Major (I) → A Major (V)</span>
         </div>
       </div>
 
-      <!-- RIGHT: ENGINE MODE, SYNC STATUS & MASTER VOLUME -->
-      <div class="topbar-right">
+      <!-- UPPER ROW 2: ENGINE MODE, ROLE, SYNC HEALTH & MASTER VOLUME -->
+      <div class="topbar-row-controls">
         <span id="engineModePill" class="pill" title="Active MAS runtime engine">Engine: Python MAS</span>
+        <span id="clientRolePill" class="pill" style="display:none;" title="Session ownership role">Controller</span>
 
         <div class="sync-pill" id="syncHealthPill" title="LookAheadSyncScheduler headroom and clock drift">
           <span class="sync-dot" id="syncDot"></span>
@@ -70,9 +45,44 @@
           <input id="volumeSlider" type="range" min="0" max="100" value="78" />
         </label>
       </div>
+
+      <!-- LOWER ROW: CArtAgO MetronomeArtifact & SheetMusicArtifact -->
+      <div class="topbar-row-secondary">
+        <div class="metronome-strip">
+          <div class="metro-item" title="CArtAgO MetronomeArtifact">
+            <span class="metro-label">MetronomeArtifact</span>
+            <span id="kpiPlayingMeasure" class="metro-value mono">M—</span>
+            <span id="kpiCycleText" class="mono" style="font-size:0.74rem; color:var(--muted);">(0/16)</span>
+          </div>
+
+          <div class="metro-divider"></div>
+
+          <div class="metro-item">
+            <div class="beat-pips" aria-label="Metronome beats">
+              <span class="beat-pip" id="beatPip0"></span>
+              <span class="beat-pip" id="beatPip1"></span>
+              <span class="beat-pip" id="beatPip2"></span>
+              <span class="beat-pip" id="beatPip3"></span>
+            </div>
+            <span id="kpiBpm" class="metro-value mono">72.0 BPM</span>
+            <span id="kpiCrisisBadge" class="pill red" style="display:none;">Crisis Recovery</span>
+          </div>
+
+          <div class="metro-divider"></div>
+
+          <div class="metro-item" title="CArtAgO SheetMusicArtifact">
+            <span class="metro-label">SheetMusicArtifact</span>
+            <span id="kpiChordText" class="metro-value" style="font-weight:600;">D Major (I) → A Major (V)</span>
+          </div>
+        </div>
+      </div>
     </header>
 
     <div id="toastBanner" class="toast-banner" role="status"></div>
+    <div id="syncActionBanner" class="maestro-banner" style="display:none; margin-bottom:10px; border-color:var(--burgundy);">
+      <span id="syncActionText">Live orchestra session is active.</span>
+      <button id="btnSyncAction" class="btn-play" style="padding:6px 14px; font-size:0.8rem;">Unlock Audio &amp; Sync</button>
+    </div>
 
     <!-- 1. MAIN WORKSPACE: CONCERT HALL STAGE + AGENTS & CONTROLS -->
     <section class="stage-workspace">
@@ -293,7 +303,7 @@
               </g>
               <rect x="-64" y="36" width="128" height="23" rx="11.5" fill="#ffffff" stroke="#d9d0c0" />
               <text x="0" y="51" text-anchor="middle" font-size="10.5" font-weight="700" fill="#1e1c19">Violin2Agent</text>
-              <text id="stageBadge-violin_2" x="0" y="71" text-anchor="middle" font-size="9.5" font-weight="600" fill="#b84a5b">SectionLeader · Canon</text>
+              <text id="stageBadge-violin_2" x="0" y="71" text-anchor="middle" font-size="9.5" font-weight="600" fill="#b84a5b">CanonLeader · Canon</text>
             </g>
 
             <!-- ========== 5. MaestroAgent (Front-Center Podium) ========== -->
@@ -357,6 +367,25 @@
         <div class="panel">
           <div class="panel-header" style="margin-bottom:12px;">
             <div class="panel-title">LLMInterpreter, MetronomeArtifact &amp; Moise+ Controls</div>
+          </div>
+
+          <!-- Ollama Local LLM Controls ([LLM-01]) -->
+          <div class="control-group">
+            <div class="control-head">
+              <label style="display:inline-flex; align-items:center; gap:6px; cursor:pointer; font-weight:600;">
+                <input id="chkUseOllama" type="checkbox" checked />
+                <span>Real Ollama LLM Mode</span>
+              </label>
+              <span id="ollamaStatusPill" class="pill green">Ollama: qwen2.5:3b</span>
+            </div>
+            <div style="display:flex; gap:8px; align-items:center; margin-top:4px;">
+              <select id="ollamaModelSelect" style="flex:1; padding:5px 8px; border-radius:6px; border:1px solid #d9d0c0; background:#fffdf8; font-size:0.8rem;">
+                <option value="qwen2.5:3b">qwen2.5:3b (Recommended Fast)</option>
+                <option value="llama3.2:3b">llama3.2:3b</option>
+                <option value="llama3">llama3 (8B)</option>
+                <option value="mistral">mistral</option>
+              </select>
+            </div>
           </div>
 
           <!-- LLMInterpreter Latency -->
@@ -468,10 +497,10 @@
       <div class="panel">
         <div class="panel-header">
           <div>
-            <div class="panel-title">Live Score Stream (SheetMusicArtifact + PriorityQueue)</div>
-            <div class="panel-sub">Red playhead tracks exact audio output; dashed zone ahead shows pre-buffered Measure N+1.</div>
+            <div class="panel-title">Live Score Stream (SheetMusicArtifact + Measure Bundle)</div>
+            <div class="panel-sub">Red playhead tracks exact DAC audio output; dashed zone ahead shows pre-buffered Measure N+1.</div>
           </div>
-          <span id="pqCountPill" class="pill mono">PriorityQueue: 0 events</span>
+          <span id="pqCountPill" class="pill mono">Measure Bundle: 0 events</span>
         </div>
 
         <div class="canvas-box">
@@ -493,7 +522,7 @@
       <div class="tabs-bar" role="tablist">
         <button class="tab-btn active" data-tab="decisions" role="tab">BDI Agent Decisions (LLMInterpreter)</button>
         <button class="tab-btn" data-tab="org" role="tab">Moise+ Organization &amp; HarmonyGuardian</button>
-        <button class="tab-btn" data-tab="queue" role="tab">PriorityQueue (Timestamped MIDI)</button>
+        <button class="tab-btn" data-tab="queue" role="tab">Timestamped MIDI Stream (Measure Bundle)</button>
       </div>
 
       <div id="tab-decisions" class="tab-pane active">
@@ -537,7 +566,7 @@
               </tr>
             </thead>
             <tbody id="pqTableBody">
-              <tr><td colspan="6" class="empty-note">No MIDI events queued in PriorityQueue yet.</td></tr>
+              <tr><td colspan="6" class="empty-note">No timestamped MIDI events buffered yet.</td></tr>
             </tbody>
           </table>
         </div>

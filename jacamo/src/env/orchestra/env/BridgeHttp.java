@@ -7,14 +7,18 @@ import java.net.http.HttpResponse;
 import java.time.Duration;
 import java.util.HashMap;
 import java.util.Map;
+import java.util.concurrent.CompletableFuture;
 
 /**
- * Lightweight zero-dependency HTTP & flat-JSON helper for Java 21 CArtAgO Artifacts
+ * Lightweight zero-dependency HTTP & resilient JSON helper for Java 21 CArtAgO Artifacts
  * and Jason Internal Actions communicating with the Python FastAPI Audio/LLM Bridge.
+ * Supports both synchronous calls and non-blocking CompletableFuture sendAsync() calls,
+ * plus full Unicode escape (backslash-uXXXX) decoding and nested object/array skipping.
  */
 public final class BridgeHttp {
 
     private static final HttpClient CLIENT = HttpClient.newBuilder()
+        .version(HttpClient.Version.HTTP_1_1)
         .connectTimeout(Duration.ofSeconds(3))
         .build();
 
@@ -47,6 +51,22 @@ public final class BridgeHttp {
         return resp.body();
     }
 
+    public static CompletableFuture<String> postJsonAsync(String url, String jsonBody, int timeoutSec) {
+        HttpRequest req = HttpRequest.newBuilder()
+            .uri(URI.create(url))
+            .timeout(Duration.ofSeconds(timeoutSec))
+            .header("Content-Type", "application/json; charset=utf-8")
+            .POST(HttpRequest.BodyPublishers.ofString(jsonBody))
+            .build();
+        return CLIENT.sendAsync(req, HttpResponse.BodyHandlers.ofString())
+            .thenApply(resp -> {
+                if (resp.statusCode() >= 400) {
+                    throw new RuntimeException("HTTP POST " + resp.statusCode() + " from " + url + ": " + resp.body());
+                }
+                return resp.body();
+            });
+    }
+
     public static String esc(String s) {
         if (s == null) return "";
         StringBuilder sb = new StringBuilder(s.length() + 8);
@@ -58,14 +78,21 @@ public final class BridgeHttp {
                 case '\n': sb.append("\\n");  break;
                 case '\r': sb.append("\\r");  break;
                 case '\t': sb.append("\\t");  break;
-                default:   sb.append(c);
+                default:
+                    if (c < 0x20) {
+                        sb.append(String.format("\\u%04x", (int) c));
+                    } else {
+                        sb.append(c);
+                    }
             }
         }
         return sb.toString();
     }
 
     /**
-     * Parses a flat JSON object {"k": "v", "n": 123, "b": true} into a String map.
+     * Parses top-level keys of a JSON object into a String map.
+     * Safely decodes Unicode escapes (backslash-uXXXX) and captures/skips nested {...} objects or [...] arrays
+     * without corrupting subsequent sibling fields.
      */
     public static Map<String, String> parseFlatJson(String json) {
         Map<String, String> map = new HashMap<>();
@@ -75,19 +102,24 @@ public final class BridgeHttp {
 
         int i = 1;
         int len = s.length() - 1;
+        int[] nextIdx = new int[1];
+
         while (i < len) {
             while (i < len && (Character.isWhitespace(s.charAt(i)) || s.charAt(i) == ',')) i++;
             if (i >= len || s.charAt(i) != '"') break;
-            int[] nextIdx = new int[1];
             String key = readJsonString(s, i, nextIdx);
             i = nextIdx[0];
 
             while (i < len && (Character.isWhitespace(s.charAt(i)) || s.charAt(i) == ':')) i++;
             if (i >= len) break;
 
+            char ch = s.charAt(i);
             String val;
-            if (s.charAt(i) == '"') {
+            if (ch == '"') {
                 val = readJsonString(s, i, nextIdx);
+                i = nextIdx[0];
+            } else if (ch == '{' || ch == '[') {
+                val = readNestedComposite(s, i, nextIdx);
                 i = nextIdx[0];
             } else {
                 int start = i;
@@ -99,6 +131,39 @@ public final class BridgeHttp {
         return map;
     }
 
+    private static String readNestedComposite(String s, int startIdx, int[] nextOut) {
+        char open = s.charAt(startIdx);
+        char close = (open == '{') ? '}' : ']';
+        int depth = 0;
+        boolean inStr = false;
+        int i = startIdx;
+        while (i < s.length()) {
+            char c = s.charAt(i);
+            if (inStr) {
+                if (c == '\\' && i + 1 < s.length()) {
+                    i += 2;
+                    continue;
+                }
+                if (c == '"') inStr = false;
+            } else {
+                if (c == '"') {
+                    inStr = true;
+                } else if (c == open) {
+                    depth++;
+                } else if (c == close) {
+                    depth--;
+                    if (depth == 0) {
+                        nextOut[0] = i + 1;
+                        return s.substring(startIdx, i + 1);
+                    }
+                }
+            }
+            i++;
+        }
+        nextOut[0] = i;
+        return s.substring(startIdx);
+    }
+
     private static String readJsonString(String s, int startQuote, int[] nextOut) {
         StringBuilder sb = new StringBuilder();
         int i = startQuote + 1;
@@ -107,14 +172,33 @@ public final class BridgeHttp {
             if (c == '\\' && i + 1 < s.length()) {
                 char n = s.charAt(i + 1);
                 switch (n) {
-                    case '"':  sb.append('"');  break;
-                    case '\\': sb.append('\\'); break;
-                    case 'n':  sb.append('\n'); break;
-                    case 'r':  sb.append('\r'); break;
-                    case 't':  sb.append('\t'); break;
-                    default:   sb.append(n);    break;
+                    case '"':  sb.append('"');  i += 2; break;
+                    case '\\': sb.append('\\'); i += 2; break;
+                    case '/':  sb.append('/');  i += 2; break;
+                    case 'b':  sb.append('\b'); i += 2; break;
+                    case 'f':  sb.append('\f'); i += 2; break;
+                    case 'n':  sb.append('\n'); i += 2; break;
+                    case 'r':  sb.append('\r'); i += 2; break;
+                    case 't':  sb.append('\t'); i += 2; break;
+                    case 'u':
+                        if (i + 5 < s.length()) {
+                            String hex = s.substring(i + 2, i + 6);
+                            try {
+                                sb.append((char) Integer.parseInt(hex, 16));
+                                i += 6;
+                                break;
+                            } catch (NumberFormatException ignored) {
+                                // fall through
+                            }
+                        }
+                        sb.append('u');
+                        i += 2;
+                        break;
+                    default:
+                        sb.append(n);
+                        i += 2;
+                        break;
                 }
-                i += 2;
             } else if (c == '"') {
                 nextOut[0] = i + 1;
                 return sb.toString();

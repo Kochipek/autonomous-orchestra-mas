@@ -20,20 +20,20 @@ class ChordSpec(BaseModel):
 
 class ScheduledMidiEvent(BaseModel):
     event_id: str
-    timestamp_ms: float
-    end_timestamp_ms: float
-    measure: int
-    beat: float
-    duration_ms: float
-    channel: int
+    timestamp_ms: float = Field(..., ge=0.0)
+    end_timestamp_ms: float = Field(..., ge=0.0)
+    measure: int = Field(..., ge=1)
+    beat: float = Field(..., ge=0.0, lt=4.0)
+    duration_ms: float = Field(..., gt=0.0)
+    channel: int = Field(..., ge=0, le=15)
     agent: str
-    midi: int
+    midi: int = Field(..., ge=21, le=108)
     note_name: str
-    velocity: int
+    velocity: int = Field(..., ge=1, le=127)
     articulation: str = "legato"
     is_ornament: bool = False
     harmony_corrected: bool = False
-    original_midi: Optional[int] = None
+    original_midi: Optional[int] = Field(default=None, ge=21, le=108)
     compensated: bool = False
     compensated_for: Optional[str] = None
 
@@ -53,7 +53,7 @@ class HarmonyCorrectionLog(BaseModel):
 class AgentDecisionDetail(BaseModel):
     velocity_adjustment: str
     articulation: str
-    octave_shift: int = 0
+    octave_shift: int = Field(default=0, ge=-1, le=1)
     ornamentation: str = "none"
     reasoning: str
 
@@ -111,9 +111,66 @@ class MeasureBundle(BaseModel):
     faulted_agents: List[str]
     compensation_map: Dict[str, str] = Field(default_factory=dict)  # missing_agent -> helper_agent
     events: List[ScheduledMidiEvent]
-    priority_queue_size: int
+    buffered_events_count: int = 0
+    dynamic_plateau: int = 0
+    quorum_hold: bool = False
+    healthy_count: int = 4
+    rebuffered: bool = False
     agent_timings: List[AgentTimingMetrics]
     decisions: List[AgentDecisionPayload]
     norms_active: List[ActiveNormState]
     acoustic_summary: Dict[str, int]
     harmony_logs: List[HarmonyCorrectionLog]
+
+
+# ==================== JACAMO JVM BRIDGE REQUEST MODELS ====================
+
+
+class JaCaMoHeartbeatRequest(BaseModel):
+    engine: str = "JaCaMo 1.3.1 JVM"
+    agents: Optional[int] = None
+    artifacts: Optional[int] = None
+    moise: Optional[str] = None
+
+
+class JaCaMoMaestroDecisionRequest(BaseModel):
+    seq: int = Field(..., ge=1)
+    measure: int = Field(..., ge=1)
+    mood: str = "serene"
+    directive: str = "Maintain steady baroque phrasing."
+    target_bpm: float = Field(default=72.0, ge=40.0, le=160.0)
+    crisis_active: bool = False
+    comp_plan: str = ""
+    reasoning: str = "[Jason BDI MaestroAgent] Deliberated on JVM."
+    total_ms: float = Field(default=16.0, ge=0.0)
+
+
+class JaCaMoConsultLLMRequest(BaseModel):
+    agent: str = "violin_1"
+    role: str = "Instrumentalist"
+    measure: int = Field(default=1, ge=1)
+    mood: str = "serene"
+    directive: str = ""
+    harmonic_context: str = ""
+    acoustic_feedback: Optional[Dict[str, int]] = None
+    can_ornament: bool = False
+    comp_targets: str = ""
+    deadline_ms: float = Field(default=2500.0, ge=100.0)
+
+
+class JaCaMoMusicianDecisionRequest(BaseModel):
+    seq: int = Field(..., ge=1)
+    agent: str
+    role: str = "Instrumentalist"
+    measure: int = Field(default=1, ge=1)
+    velocity_adjustment: str = "+0"
+    articulation: str = "legato"
+    octave_shift: int = Field(default=0, ge=-1, le=1)
+    ornamentation: str = "none"
+    reasoning: str = "Jason BDI decision."
+    source: str = "jacamo_bdi"
+    llm_ms: float = Field(default=0.0, ge=0.0)
+    total_ms: float = Field(default=8.0, ge=0.0)
+    faulted: bool = False
+    comp_targets: str = ""
+    comp_strategy: str = "auto"

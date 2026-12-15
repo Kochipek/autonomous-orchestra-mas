@@ -67,24 +67,41 @@ body {
   gap: 18px;
 }
 
-/* ==================== TOP STUDIO BAR ==================== */
+/* ==================== TOP STUDIO BAR (CLEAN 3-BAND STACKED LAYOUT) ==================== */
 .topbar {
   background: var(--surface);
   border: 1px solid var(--border);
   border-radius: var(--radius);
-  padding: 14px 20px;
-  display: grid;
-  grid-template-columns: auto 1fr auto;
-  align-items: center;
-  gap: 20px;
+  padding: 12px 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
   box-shadow: var(--shadow-sm);
 }
 
-@media (max-width: 980px) {
-  .topbar {
-    grid-template-columns: 1fr;
-    justify-items: start;
-  }
+.topbar-row-primary {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+}
+
+.topbar-row-controls {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  flex-wrap: wrap;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+}
+
+.topbar-row-secondary {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding-top: 8px;
+  border-top: 1px solid var(--border);
 }
 
 .brand-group {
@@ -588,6 +605,13 @@ input[type="range"] {
   background: var(--ink);
   border-color: var(--ink);
   color: #ffffff;
+}
+
+.seg-btn.queued {
+  background: var(--brass-soft);
+  border: 1px dashed var(--brass);
+  color: #8c6018;
+  font-weight: 600;
 }
 
 .check-label {

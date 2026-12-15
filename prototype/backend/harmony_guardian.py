@@ -4,24 +4,19 @@ from typing import List, Optional, Tuple
 from .models import ChordSpec, HarmonyCorrectionLog
 from .score_canon_d import midi_to_name
 
-try:
-    import music21  # type: ignore
-    HAS_MUSIC21 = True
-except Exception:
-    HAS_MUSIC21 = False
-
 D_MAJOR_SCALE_PCS = {2, 4, 6, 7, 9, 11, 1}
 
 
 class HarmonyGuardian:
     """
-    HarmonyGuardian Validation Layer.
+    HarmonyGuardian Validation Layer (FastTheory ChordSnap — pure Python < 0.2 ms, [LLM-03 / 6-A]).
     Checks LLM-proposed ornamentations and notes against the measure's active chord.
-    Snaps harsh dissonances (minor 2nd clash or out-of-key tones) to the nearest chord tone.
+    Snaps harsh dissonances (minor 2nd clash, out-of-key tones, or strong-beat non-chord ornaments)
+    to the nearest consonant chord tone.
     """
 
     def __init__(self) -> None:
-        self.engine_name = "music21 + ChordSnap" if HAS_MUSIC21 else "FastTheory ChordSnap"
+        self.engine_name = "FastTheory ChordSnap"
 
     @staticmethod
     def _active_chord(beat: float, chords: List[ChordSpec]) -> ChordSpec:

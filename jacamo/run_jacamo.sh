@@ -14,7 +14,7 @@ fi
 
 echo "[1/2] Compiling CArtAgO Java Artifacts & Jason Internal Actions..."
 mkdir -p "$ROOT_DIR/jacamo/build/classes"
-javac -cp "$JACAMO_BIN" -d "$ROOT_DIR/jacamo/build/classes" \
+javac -encoding UTF-8 -proc:none -cp "$JACAMO_BIN" -d "$ROOT_DIR/jacamo/build/classes" \
   "$ROOT_DIR/jacamo/src/env/orchestra/env/"*.java \
   "$ROOT_DIR/jacamo/src/env/orchestra/"*.java
 

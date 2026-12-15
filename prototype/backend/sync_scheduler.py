@@ -1,12 +1,18 @@
 from __future__ import annotations
 
 import asyncio
-import heapq
+import os
 import time
 import uuid
 from typing import Any, Awaitable, Callable, Dict, List, Optional, Tuple
 
-from .agents import MaestroAgent, MusicianAgent, _parse_vel_delta
+from .agents import (
+    MaestroAgent,
+    MusicianAgent,
+    _parse_vel_delta,
+    fold_to_instrument_range,
+    select_ornament_anchor,
+)
 from .artifacts import AcousticSpaceArtifact, MetronomeArtifact, SheetMusicArtifact
 from .harmony_guardian import HarmonyGuardian
 from .jacamo_bridge import JaCaMoBridge
@@ -29,16 +35,24 @@ BroadcastFn = Callable[[Dict[str, Any]], Awaitable[None]]
 
 class LookAheadSyncScheduler:
     """
-    Look-Ahead Measure Buffering & Timestamped MIDI Priority Queue Engine.
+    Look-Ahead Measure Buffering & Measure-Batched Timestamped MIDI Scheduler ([SYNC-01 / 7-B]).
     Dual-Mode Architecture:
       - JaCaMo 1.3.1 JVM Mode (when real JaCaMo Jason/CArtAgO/Moise+ is connected via /api/jacamo/*)
       - Standalone Python MAS Mode (automatic seamless fallback when JaCaMo JVM is not running)
+    Enforces Ensemble Minimum Quorum = 2 via MaestroAgent HOLD/STANDBY ([SYNC-06 / 9-A]).
     """
 
     SAFETY_MARGIN_MS = 240.0
     PRE_ROLL_LEAD_SEC = 0.40
+    PREEMPTIVE_REBUFFER_MIN_MS = 750.0
 
-    def __init__(self, broadcast: BroadcastFn) -> None:
+    def __init__(
+        self,
+        broadcast: BroadcastFn,
+        jacamo_bridge: Optional[JaCaMoBridge] = None,
+        require_jacamo: Optional[bool] = None,
+        allow_jacamo: bool = True,
+    ) -> None:
         self.broadcast = broadcast
 
         self.metronome = MetronomeArtifact(initial_bpm=72.0)
@@ -47,7 +61,12 @@ class LookAheadSyncScheduler:
         self.moise = MoiseOrganization()
         self.harmony_guardian = HarmonyGuardian()
         self.llm = LLMInterpreter()
-        self.jacamo_bridge = JaCaMoBridge()
+        self.allow_jacamo: bool = allow_jacamo
+        self.jacamo_bridge: JaCaMoBridge = jacamo_bridge if jacamo_bridge is not None else JaCaMoBridge()
+        if require_jacamo is None:
+            self.require_jacamo: bool = os.environ.get("ORCHESTRA_REQUIRE_JACAMO", "").strip().lower() in ("1", "true", "yes")
+        else:
+            self.require_jacamo = bool(require_jacamo)
 
         self.maestro = MaestroAgent(self.metronome, self.acoustic_space, self.moise)
         self.musicians: List[MusicianAgent] = [
@@ -56,7 +75,7 @@ class LookAheadSyncScheduler:
                 self.sheet_music, self.acoustic_space, self.moise, self.harmony_guardian, self.llm,
             ),
             MusicianAgent(
-                "violin_2", "SectionLeader",
+                "violin_2", "CanonLeader",
                 self.sheet_music, self.acoustic_space, self.moise, self.harmony_guardian, self.llm,
             ),
             MusicianAgent(
@@ -70,28 +89,49 @@ class LookAheadSyncScheduler:
         ]
         self._musician_map: Dict[str, MusicianAgent] = {m.agent_id: m for m in self.musicians}
 
-        self.priority_queue: List[Tuple[float, int, ScheduledMidiEvent]] = []
-        self._pq_seq: int = 0
-
         self.running: bool = False
+        self.paused: bool = False
+        self.quorum_hold: bool = False
+        self._pause_started_wall: float = 0.0
+        self._resume_event: asyncio.Event = asyncio.Event()
+        self._resume_event.set()
+        self._fault_changed_event: asyncio.Event = asyncio.Event()
+        self._fault_version: int = 0
         self.auto_chaos_m12: bool = False
         self._task: Optional[asyncio.Task[None]] = None
         self._server_t0: float = 0.0
         self._playing_measure: int = 0
         self._buffered_bundles: Dict[int, MeasureBundle] = {}
+        self._last_buffered_event_count: int = 0
+
+    def healthy_instrument_count(self) -> int:
+        return sum(1 for m in self.musicians if not m.is_faulted)
 
     @property
     def engine_mode(self) -> str:
-        return "jacamo_jvm" if self.jacamo_bridge.is_connected else "python_mas"
+        return "jacamo_jvm" if (self.allow_jacamo and self.jacamo_bridge.is_connected) else "python_mas"
+
+    def get_elapsed_ms(self) -> float:
+        if not self.running or self._server_t0 <= 0:
+            return 0.0
+        ref_wall = self._pause_started_wall if self.paused else time.monotonic()
+        return (ref_wall - self._server_t0) * 1000.0
 
     def get_status(self) -> Dict[str, Any]:
-        elapsed_ms = (time.monotonic() - self._server_t0) * 1000.0 if self.running else 0.0
+        elapsed_ms = self.get_elapsed_ms()
         return {
             "type": "state_snapshot",
             "running": self.running,
+            "paused": self.paused,
+            "quorum_hold": self.quorum_hold,
+            "healthy_count": self.healthy_instrument_count(),
+            "min_quorum": self.moise.MIN_ENSEMBLE_QUORUM,
+            "dynamic_plateau": self.moise.dynamic_plateau,
+            "persistent_mood": self.moise.persistent_mood,
             "engine_mode": self.engine_mode,
-            "jacamo_connected": self.jacamo_bridge.is_connected,
+            "jacamo_connected": self.allow_jacamo and self.jacamo_bridge.is_connected,
             "jacamo_info": self.jacamo_bridge.engine_info,
+            "require_jacamo": self.require_jacamo,
             "playing_measure": self._playing_measure,
             "buffered_measure": self.metronome.current_measure,
             "bpm": self.metronome.current_bpm,
@@ -100,32 +140,106 @@ class LookAheadSyncScheduler:
             "simulated_latency_ms": self.llm.simulated_latency_ms,
             "use_ollama": self.llm.use_ollama,
             "ollama_model": self.llm.ollama_model,
+            "ollama_ok": self.llm.last_ollama_ok,
+            "ollama_error": self.llm.last_ollama_error,
             "harmony_engine": self.harmony_guardian.engine_name,
             "crisis_active": self.moise.crisis_active,
             "faulted_agents": sorted(self.moise.faulted_agents),
             "compensation_map": dict(self.moise.compensation_map),
             "auto_chaos_m12": self.auto_chaos_m12,
             "manual_cadenza": self.moise.manual_cadenza,
-            "priority_queue_size": len(self.priority_queue),
+            "buffered_events_count": self._last_buffered_event_count,
+        }
+
+    def get_mid_stream_sync_payload(self) -> Optional[Dict[str, Any]]:
+        """Returns active & buffered MeasureBundles plus exact elapsed_ms for mid-stream WebSocket join/reconnect."""
+        if not self.running or not self._buffered_bundles:
+            return None
+        bundles = [
+            self._buffered_bundles[m].model_dump()
+            for m in sorted(self._buffered_bundles.keys())
+            if m >= max(1, self._playing_measure)
+        ]
+        return {
+            "type": "session_sync",
+            "running": self.running,
+            "paused": self.paused,
+            "engine_mode": self.engine_mode,
+            "playing_measure": self._playing_measure,
+            "buffered_measure": self.metronome.current_measure,
+            "bpm": self.metronome.current_bpm,
+            "base_bpm": self.metronome.base_bpm,
+            "server_elapsed_ms": round(self.get_elapsed_ms(), 2),
+            "bundles": bundles,
         }
 
     async def start(self, bpm: Optional[float] = None) -> None:
+        if self.require_jacamo and not (self.allow_jacamo and self.jacamo_bridge.is_connected):
+            await self.broadcast({
+                "type": "system_event",
+                "level": "danger",
+                "title": "JaCaMo JVM Required",
+                "detail": "Strict --require-jacamo mode is active, but JaCaMo 1.3.1 JVM is not connected. Start JVM via run_orchestra.py or jacamo/run_jacamo.ps1.",
+            })
+            return
+
         if self.running:
             await self.stop()
 
         self.metronome.reset(bpm=bpm if bpm is not None else self.metronome.base_bpm)
         self.acoustic_space.reset()
         self.moise.reset()
-        self.priority_queue.clear()
+        for m in self.musicians:
+            m.is_faulted = False
         self._buffered_bundles.clear()
-        self._pq_seq = 0
+        self._last_buffered_event_count = 0
         self._playing_measure = 0
+        self.paused = False
+        self.quorum_hold = False
+        self._pause_started_wall = 0.0
+        self._resume_event.set()
+        self._fault_changed_event.clear()
+        self._fault_version = 0
         self.running = True
 
         self._task = asyncio.create_task(self._run_loop())
 
+    async def pause(self, reason: str = "Session paused (sleep / audio suspended).") -> None:
+        if not self.running or self.paused:
+            return
+        self.paused = True
+        self._pause_started_wall = time.monotonic()
+        self._resume_event.clear()
+        await self.broadcast({
+            "type": "session_paused",
+            "reason": reason,
+            "playing_measure": self._playing_measure,
+            "server_elapsed_ms": round(self.get_elapsed_ms(), 2),
+        })
+
+    async def resume(self) -> None:
+        if not self.running or not self.paused:
+            return
+        paused_sec = max(0.0, time.monotonic() - self._pause_started_wall)
+        # Shift server_t0 forward by paused_sec + pre-roll margin so resumed measure aligns cleanly
+        self._server_t0 += paused_sec + 0.15
+        self.paused = False
+        self._pause_started_wall = 0.0
+        self._resume_event.set()
+        sync_payload = self.get_mid_stream_sync_payload()
+        await self.broadcast({
+            "type": "session_resumed",
+            "server_elapsed_ms": round(self.get_elapsed_ms(), 2),
+            "playing_measure": self._playing_measure,
+            "bundles": sync_payload["bundles"] if sync_payload else [],
+        })
+
     async def stop(self) -> None:
         self.running = False
+        self.paused = False
+        self.quorum_hold = False
+        self._resume_event.set()
+        self._fault_changed_event.set()
         if self._task and not self._task.done():
             self._task.cancel()
             try:
@@ -145,43 +259,76 @@ class LookAheadSyncScheduler:
             "message": f"MetronomeArtifact updated to {val} BPM (applied on next buffered measure).",
         })
 
-    async def set_latency(self, latency_ms: int, use_ollama: Optional[bool] = None) -> None:
-        self.llm.configure(simulated_latency_ms=latency_ms, use_ollama=use_ollama)
+    async def set_latency(
+        self,
+        latency_ms: Optional[int] = None,
+        use_ollama: Optional[bool] = None,
+        ollama_model: Optional[str] = None,
+    ) -> None:
+        self.llm.configure(
+            simulated_latency_ms=latency_ms,
+            use_ollama=use_ollama,
+            ollama_model=ollama_model,
+        )
+        mode_msg = (
+            f"Ollama LLM enabled ({self.llm.ollama_model})"
+            if self.llm.use_ollama
+            else f"LLMInterpreter latency set to {self.llm.simulated_latency_ms} ms (Constrained AI mode)."
+        )
         await self.broadcast({
             "type": "control_ack",
             "action": "set_latency",
             "simulated_latency_ms": self.llm.simulated_latency_ms,
             "use_ollama": self.llm.use_ollama,
-            "message": f"LLMInterpreter latency set to {self.llm.simulated_latency_ms} ms.",
+            "ollama_model": self.llm.ollama_model,
+            "message": mode_msg,
         })
 
     async def inject_agent_fault(self, agent: str, enabled: bool) -> None:
         if agent not in self.moise.VALID_INSTRUMENTS:
             return
         label = AGENT_DISPLAY_NAMES.get(agent, agent)
+        musician = self._musician_map.get(agent)
         if enabled:
             self.moise.inject_fault(agent)
-            msg = f"Fault injected into {label}: will publish velocity=0 to AcousticSpaceArtifact on next measure, triggering Moise+ compensate_failure."
+            if musician:
+                musician.set_faulted(True)
+            # Option B: reflect immediate 0 ms mid-measure string snap in AcousticSpaceArtifact
+            if self._playing_measure > 0:
+                self.acoustic_space.update_agent_level(self._playing_measure, agent, 0)
+            if self.metronome.current_measure > self._playing_measure:
+                self.acoustic_space.update_agent_level(self.metronome.current_measure, agent, 0)
+            msg = f"Fault injected into {label}: instant 0 ms audio mute + pre-emptive re-buffer of next measure."
         else:
             self.moise.heal_fault(agent)
-            msg = f"{label} repaired — rejoining orchestra on the next buffered measure."
+            if musician:
+                musician.set_faulted(False)
+            msg = f"{label} repaired — pre-emptive re-buffer queued for clean handoff on the next measure."
 
+        self._fault_version += 1
+        self._fault_changed_event.set()
         await self.broadcast({
             "type": "control_ack",
             "action": "agent_fault",
             "agent": agent,
             "enabled": enabled,
             "faulted_agents": sorted(self.moise.faulted_agents),
+            "healthy_count": self.healthy_instrument_count(),
             "message": msg,
         })
 
     async def heal_all_faults(self) -> None:
         self.moise.faulted_agents.clear()
+        for m in self.musicians:
+            m.set_faulted(False)
+        self._fault_version += 1
+        self._fault_changed_event.set()
         await self.broadcast({
             "type": "control_ack",
             "action": "agent_fault",
             "faulted_agents": [],
-            "message": "All instrument agents repaired — returning to full ensemble.",
+            "healthy_count": self.healthy_instrument_count(),
+            "message": "All instrument agents repaired — clean stigmergic handoff to full ensemble.",
         })
 
     async def set_auto_chaos_m12(self, enabled: bool) -> None:
@@ -250,6 +397,7 @@ class LookAheadSyncScheduler:
         can_ornament = bool(payload.get("can_ornament", False))
         comp_csv = str(payload.get("comp_targets", ""))
         comp_targets = [x.strip() for x in comp_csv.split(",") if x.strip()]
+        comp_strategy = str(payload.get("comp_strategy", "auto"))
         deadline_ms = float(payload.get("deadline_ms", 2500.0))
 
         await self.broadcast({
@@ -275,6 +423,7 @@ class LookAheadSyncScheduler:
                     velocity_obligation=vel_obl,
                     can_ornament=can_ornament,
                     compensating_targets=comp_targets,
+                    timeout_sec=budget_sec,
                 ),
                 timeout=budget_sec,
             )
@@ -306,7 +455,7 @@ class LookAheadSyncScheduler:
         """Called by CArtAgO AcousticSpaceArtifact.submit_musician_decision() for each Jason agent."""
         seq = int(payload.get("seq", 0))
         agent_id = str(payload.get("agent", ""))
-        ctx = self.jacamo_bridge.get_measure_context(seq)
+        ctx = await self.jacamo_bridge.wait_measure_context(seq, timeout_sec=0.8)
         musician = self._musician_map.get(agent_id)
         if not ctx or not musician:
             return {"avg_velocity": 0, "ok": False}
@@ -327,6 +476,7 @@ class LookAheadSyncScheduler:
         total_ms = float(payload.get("total_ms", llm_ms + 8.0))
         comp_csv = str(payload.get("comp_targets", ""))
         comp_targets = [x.strip() for x in comp_csv.split(",") if x.strip()]
+        comp_strategy = str(payload.get("comp_strategy", "auto"))
 
         detail = AgentDecisionDetail(
             velocity_adjustment=str(payload.get("velocity_adjustment", "+0")),
@@ -373,15 +523,14 @@ class LookAheadSyncScheduler:
             })
             return {"avg_velocity": 0, "ok": True}
 
-        # Apply score + compensation + HarmonyGuardian validation
+        # Apply score + BDI-selected compensation strategy ([JCM-07 / 1-A]) + gradual ramp ([ORG-03 / 3-B]) + HarmonyGuardian
         t_h0 = time.perf_counter()
-        base_notes, extra_comp_notes = musician._build_compensation_notes(measure, comp_targets, chords)
+        base_notes, extra_comp_notes = musician._build_compensation_notes(
+            measure, comp_targets, chords, comp_strategy=comp_strategy
+        )
         vel_obl = self.moise.get_velocity_obligation(measure)
-        vel_delta = _parse_vel_delta(detail.velocity_adjustment)
-        if vel_obl > 0 and vel_delta < vel_obl:
-            vel_delta = vel_obl
-        elif vel_obl < 0 and vel_delta > vel_obl:
-            vel_delta = vel_obl
+        raw_vel_delta = _parse_vel_delta(detail.velocity_adjustment)
+        expressive_delta = raw_vel_delta - vel_obl
 
         can_ornament = self.moise.can_ornament(agent_id, is_cadenza)
         working_notes: List[Tuple[NoteSpec, bool, Optional[str]]] = [(n, False, None) for n in base_notes]
@@ -389,15 +538,15 @@ class LookAheadSyncScheduler:
             working_notes.append((cn, False, missing_agent))
 
         if can_ornament and detail.ornamentation != "none" and working_notes:
-            anchor = working_notes[-1][0]
             orn_beat = 3.5 if detail.ornamentation == "passing_tone_on_beat_4" else 1.5
+            anchor = select_ornament_anchor(working_notes, orn_beat)
             candidate_midi = anchor.midi + (1 if measure % 2 == 1 else 2)
             working_notes.append(
                 (
                     NoteSpec(
                         beat=orn_beat,
                         duration_beats=0.45,
-                        midi=min(91, candidate_midi),
+                        midi=fold_to_instrument_range(agent_id, min(91, candidate_midi)),
                         velocity=min(115, anchor.velocity + 6),
                     ),
                     True,
@@ -419,7 +568,7 @@ class LookAheadSyncScheduler:
         velocities_used: List[int] = []
 
         for note, is_orn, comp_for in working_notes:
-            shifted_midi = max(31, min(93, note.midi + (detail.octave_shift * 12)))
+            shifted_midi = fold_to_instrument_range(agent_id, note.midi + (detail.octave_shift * 12))
             validated_midi, h_log = self.harmony_guardian.validate_note(
                 measure=measure,
                 agent=agent_id,
@@ -432,7 +581,13 @@ class LookAheadSyncScheduler:
                 harmony_logs.append(h_log)
 
             is_comp = comp_for is not None
-            final_vel = max(28, min(122, note.velocity + vel_delta + (8 if is_comp else 0)))
+            beat_obl = self.moise.get_velocity_obligation_at_beat(measure, note.beat)
+            note_vel_delta = beat_obl + expressive_delta
+            if beat_obl > 0 and note_vel_delta < beat_obl:
+                note_vel_delta = beat_obl
+            elif beat_obl < 0 and note_vel_delta > beat_obl:
+                note_vel_delta = beat_obl
+            final_vel = max(28, min(122, note.velocity + note_vel_delta + (6 if is_comp else 0)))
             velocities_used.append(final_vel)
 
             ts_ms = start_offset_ms + (note.beat * beat_ms)
@@ -512,26 +667,94 @@ class LookAheadSyncScheduler:
         })
         return {"avg_velocity": avg_vel, "ok": True}
 
-    # ==================== CORE PRIORITY QUEUE & LOOK-AHEAD LOOP ====================
+    # ==================== MEASURE-BATCHED LOOK-AHEAD LOOP & QUORUM HOLD ====================
 
-    def _enqueue_events(self, events: List[ScheduledMidiEvent]) -> None:
-        for ev in events:
-            self._pq_seq += 1
-            heapq.heappush(self.priority_queue, (ev.timestamp_ms, self._pq_seq, ev))
+    async def _wait_for_ensemble_quorum(self, upcoming_measure: int, wait_current_end_wall: Optional[float] = None) -> bool:
+        """
+        Enforces Ensemble Minimum Quorum = 2 ([SYNC-06 / 9-A]):
+        When healthy_count < 2 (3 or 4 instruments faulted), MaestroAgent enters HOLD / STANDBY:
+          1) Lets the currently playing measure finish cleanly (if any), then freezes MetronomeArtifact
+             so empty measures never advance.
+          2) Waits via _fault_changed_event until >= 2 instruments are healthy again.
+          3) Re-anchors _server_t0 on resume and returns True so the caller triggers session_resumed.
+        """
+        if self.healthy_instrument_count() >= self.moise.MIN_ENSEMBLE_QUORUM:
+            return False
 
-    def _prune_played_events(self, elapsed_ms: float) -> None:
-        while self.priority_queue and self.priority_queue[0][0] < elapsed_ms - 120.0:
-            heapq.heappop(self.priority_queue)
+        # Finish playing current measure cleanly before freezing
+        if wait_current_end_wall is not None:
+            rem = wait_current_end_wall - time.monotonic()
+            if rem > 0:
+                await asyncio.sleep(rem)
 
-    async def _compute_next_measure(self, available_window_ms: float) -> MeasureBundle:
-        upcoming_m = self.metronome.current_measure + 1
+        if self.healthy_instrument_count() >= self.moise.MIN_ENSEMBLE_QUORUM or not self.running:
+            return False
+
+        self.quorum_hold = True
+        self.moise.crisis_active = True
+        self.moise.compensation_map.clear()
+        hold_msg = (
+            f"MaestroAgent HOLD / STANDBY (Quorum < {self.moise.MIN_ENSEMBLE_QUORUM}): "
+            f"Only {self.healthy_instrument_count()} healthy musician(s). "
+            f"Frozen before Measure {upcoming_measure} until at least {self.moise.MIN_ENSEMBLE_QUORUM} instruments recover."
+        )
+        self.acoustic_space.set_directive("quorum_hold", hold_msg)
+        await self.broadcast({
+            "type": "quorum_hold",
+            "active": True,
+            "healthy_count": self.healthy_instrument_count(),
+            "min_quorum": self.moise.MIN_ENSEMBLE_QUORUM,
+            "paused_before_measure": upcoming_measure,
+            "faulted_agents": sorted(self.moise.faulted_agents),
+            "directive": hold_msg,
+        })
+
+        while self.running and self.healthy_instrument_count() < self.moise.MIN_ENSEMBLE_QUORUM:
+            self._fault_changed_event.clear()
+            try:
+                await asyncio.wait_for(self._fault_changed_event.wait(), timeout=0.25)
+            except asyncio.TimeoutError:
+                pass
+
+        self.quorum_hold = False
+        if not self.running:
+            return False
+
+        # Re-anchor wall clock cleanly to exact cumulative_offset_ms + PRE_ROLL_LEAD_SEC ([SYNC-06])
+        resume_offset_ms = self.metronome.cumulative_offset_ms
+        self._server_t0 = time.monotonic() + self.PRE_ROLL_LEAD_SEC - (resume_offset_ms / 1000.0)
+        await self.broadcast({
+            "type": "quorum_hold",
+            "active": False,
+            "healthy_count": self.healthy_instrument_count(),
+            "min_quorum": self.moise.MIN_ENSEMBLE_QUORUM,
+            "resuming_measure": upcoming_measure,
+            "directive": f"Ensemble quorum restored ({self.healthy_instrument_count()}/4 healthy) — resuming at Measure {upcoming_measure}.",
+        })
+        return True
+
+    async def _compute_next_measure(
+        self,
+        available_window_ms: float,
+        replace_measure: Optional[Tuple[int, float]] = None,
+    ) -> MeasureBundle:
+        if replace_measure is not None:
+            upcoming_m, replace_start_offset_ms = replace_measure
+        else:
+            upcoming_m = self.metronome.current_measure + 1
+            replace_start_offset_ms = None
+
         if self.auto_chaos_m12 and upcoming_m == 12 and "violin_1" not in self.moise.faulted_agents:
             self.moise.inject_fault("violin_1")
+            if "violin_1" in self._musician_map:
+                self._musician_map["violin_1"].set_faulted(True)
+            if self._playing_measure > 0:
+                self.acoustic_space.update_agent_level(self._playing_measure, "violin_1", 0)
             await self.broadcast({
                 "type": "system_event",
                 "level": "danger",
                 "title": "Measure 12 Chaos Scenario",
-                "detail": "Violin1Agent string snapped. AcousticSpaceArtifact detection & PianoAgent compensation trigger on Measure 13.",
+                "detail": "Violin1Agent string snapped. AcousticSpaceArtifact detection & PianoAgent compensation activated immediately.",
             })
 
         deadline_ms = max(450.0, available_window_ms - self.SAFETY_MARGIN_MS)
@@ -542,30 +765,54 @@ class LookAheadSyncScheduler:
             "deadline_ms": round(deadline_ms, 1),
             "window_ms": round(available_window_ms, 1),
             "engine_mode": self.engine_mode,
+            "rebuffered": replace_start_offset_ms is not None,
         })
 
         # Route to Real JaCaMo 1.3.1 JVM if connected!
-        if self.jacamo_bridge.is_connected:
-            bundle = await self._compute_measure_via_jacamo(upcoming_m, deadline_ms)
+        if self.allow_jacamo and self.jacamo_bridge.is_connected:
+            bundle = await self._compute_measure_via_jacamo(
+                upcoming_m, deadline_ms, replace_start_offset_ms=replace_start_offset_ms
+            )
             if bundle is not None:
                 self._buffered_bundles[bundle.measure] = bundle
                 return bundle
+            if self.require_jacamo:
+                raise RuntimeError("JaCaMo 1.3.1 JVM timed out while strict --require-jacamo mode is enabled.")
+
+        if self.require_jacamo:
+            raise RuntimeError("JaCaMo 1.3.1 JVM is disconnected while strict --require-jacamo mode is enabled.")
 
         # Standalone Python MAS path (zero breakage fallback)
-        return await self._compute_measure_via_python(upcoming_m, deadline_ms)
+        return await self._compute_measure_via_python(
+            upcoming_m, deadline_ms, replace_start_offset_ms=replace_start_offset_ms
+        )
 
-    async def _compute_measure_via_jacamo(self, upcoming_m: int, deadline_ms: float) -> Optional[MeasureBundle]:
+    async def _compute_measure_via_jacamo(
+        self,
+        upcoming_m: int,
+        deadline_ms: float,
+        replace_start_offset_ms: Optional[float] = None,
+    ) -> Optional[MeasureBundle]:
         harmonic_context = self.sheet_music.get_harmonic_context(upcoming_m)
         is_cadenza = self.sheet_music.is_cadenza(upcoming_m) or self.moise.manual_cadenza
 
-        # Effective forced directive for JaCaMo maestro.asl
+        # Effective forced directive for JaCaMo maestro.asl (including persistent dramatic [4-A], dynamic plateau [3-B], & auto-cycle reset)
+        self.moise._sync_completed_ramps(upcoming_m)
+        self.moise.maybe_reset_auto_plateau(upcoming_m)
         forced_dir = self.moise.forced_directive
         if forced_dir is None:
             if self.moise.crescendo_until_measure is not None and upcoming_m <= self.moise.crescendo_until_measure:
                 forced_dir = "crescendo"
             elif self.moise.diminuendo_until_measure is not None and upcoming_m <= self.moise.diminuendo_until_measure:
                 forced_dir = "diminuendo"
+            elif self.moise.persistent_mood == "dramatic":
+                forced_dir = "dramatic"
+            elif self.moise.dynamic_plateau > 0:
+                forced_dir = "forte_plateau"
+            elif self.moise.dynamic_plateau < 0:
+                forced_dir = "piano_plateau"
 
+        ready_agents = sorted(self.acoustic_space.consume_ready_agents())
         t0 = time.perf_counter()
         seq = self.jacamo_bridge.open_tick(
             measure=upcoming_m,
@@ -576,6 +823,7 @@ class LookAheadSyncScheduler:
             is_cadenza=is_cadenza,
             forced_directive=forced_dir,
             faulted_agents=sorted(self.moise.faulted_agents),
+            ready_agents=ready_agents,
         )
         # Clear one-shot forced directive once dispatched
         if self.moise.forced_directive in ("dramatic", "normal", "crescendo", "diminuendo"):
@@ -599,10 +847,15 @@ class LookAheadSyncScheduler:
         self.moise.crisis_active = crisis_active
         self.moise.compensation_map = comp_plan
         if mood == "crescendo" and (self.moise.crescendo_until_measure is None or upcoming_m > self.moise.crescendo_until_measure):
-            self.moise.crescendo_until_measure = upcoming_m + 1
+            self.moise.trigger_crescendo(upcoming_m, auto=(forced_dir != "crescendo"))
+        elif mood == "diminuendo" and (self.moise.diminuendo_until_measure is None or upcoming_m > self.moise.diminuendo_until_measure):
+            self.moise.trigger_diminuendo(upcoming_m, auto=(forced_dir != "diminuendo"))
         self.acoustic_space.set_directive(mood, directive)
 
-        measure, bpm, start_offset_ms, dur_ms = self.metronome.allocate_next_measure()
+        if replace_start_offset_ms is not None:
+            measure, bpm, start_offset_ms, dur_ms = self.metronome.reallocate_current_measure(replace_start_offset_ms)
+        else:
+            measure, bpm, start_offset_ms, dur_ms = self.metronome.allocate_next_measure()
         chords = self.sheet_music.get_chords(measure)
         remaining_deadline_ms = max(320.0, deadline_ms - maestro_elapsed)
 
@@ -658,10 +911,10 @@ class LookAheadSyncScheduler:
             "total_ms": maestro_timing.total_ms,
         })
 
-        # Wait for all 4 parallel Jason BDI musician agents within DeadlineGuard window
+        # Wait for all 4 parallel Jason BDI musician agents strictly within DeadlineGuard window
         musician_results = await self.jacamo_bridge.wait_musicians(
             seq,
-            timeout_sec=max(0.30, (remaining_deadline_ms + 80.0) / 1000.0),
+            timeout_sec=max(0.28, remaining_deadline_ms / 1000.0),
         )
 
         all_events: List[ScheduledMidiEvent] = []
@@ -672,21 +925,16 @@ class LookAheadSyncScheduler:
         for musician in self.musicians:
             res = musician_results.get(musician.agent_id)
             if res is None:
-                # DeadlineGuard fallback if a specific Jason agent missed the deadline
-                evs, dec, tim, h_logs, avg_vel = await musician.compute_measure(
+                # Zero-LLM instant (<1 ms) DeadlineGuard fallback when a Jason agent misses the deadline
+                evs, dec, tim, h_logs, avg_vel = musician.build_safe_fallback_measure(
                     measure=measure,
                     bpm=bpm,
                     measure_start_offset_ms=start_offset_ms,
                     chords=chords,
                     harmonic_context=harmonic_context,
-                    conductor_mood=mood,
                     conductor_directive=directive,
-                    is_cadenza=is_cadenza,
-                    deadline_ms=160.0,
-                    on_stage=None,
+                    deadline_ms=remaining_deadline_ms,
                 )
-                tim.status = "FALLBACK_DEADLINE"
-                tim.source = "deadline_fallback"
                 all_events.extend(evs)
                 decisions.append(dec)
                 timings.append(tim)
@@ -700,13 +948,11 @@ class LookAheadSyncScheduler:
                 self.acoustic_space.update_agent_level(measure, musician.agent_id, res["avg_vel"])
 
         all_events.sort(key=lambda e: (e.timestamp_ms, e.channel, e.midi))
-        self._enqueue_events(all_events)
+        self._last_buffered_event_count = len(all_events)
 
-        now_elapsed_ms = (time.monotonic() - self._server_t0) * 1000.0 if self._server_t0 > 0 else 0.0
-        self._prune_played_events(now_elapsed_ms)
-
+        now_elapsed_ms = self.get_elapsed_ms() if self._server_t0 > 0 else 0.0
         lead_ms = (start_offset_ms - now_elapsed_ms) if self._server_t0 > 0 else (self.PRE_ROLL_LEAD_SEC * 1000.0)
-        norms = self.moise.evaluate_norms(measure, is_cadenza)
+        norms = self.moise.evaluate_norms(measure, is_cadenza, quorum_hold=self.quorum_hold)
 
         return MeasureBundle(
             engine_mode="jacamo_jvm",
@@ -727,7 +973,11 @@ class LookAheadSyncScheduler:
             faulted_agents=sorted(self.moise.faulted_agents),
             compensation_map=dict(self.moise.compensation_map),
             events=all_events,
-            priority_queue_size=len(self.priority_queue),
+            buffered_events_count=len(all_events),
+            dynamic_plateau=self.moise.dynamic_plateau,
+            quorum_hold=self.quorum_hold,
+            healthy_count=self.healthy_instrument_count(),
+            rebuffered=replace_start_offset_ms is not None,
             agent_timings=timings,
             decisions=decisions,
             norms_active=norms,
@@ -735,14 +985,22 @@ class LookAheadSyncScheduler:
             harmony_logs=harmony_logs,
         )
 
-    async def _compute_measure_via_python(self, upcoming_m: int, deadline_ms: float) -> MeasureBundle:
+    async def _compute_measure_via_python(
+        self,
+        upcoming_m: int,
+        deadline_ms: float,
+        replace_start_offset_ms: Optional[float] = None,
+    ) -> MeasureBundle:
         mood, directive, maestro_decision, maestro_timing = await self.maestro.deliberate(
             measure=upcoming_m,
             deadline_ms=deadline_ms,
             on_stage=self.broadcast,
         )
 
-        measure, bpm, start_offset_ms, dur_ms = self.metronome.allocate_next_measure()
+        if replace_start_offset_ms is not None:
+            measure, bpm, start_offset_ms, dur_ms = self.metronome.reallocate_current_measure(replace_start_offset_ms)
+        else:
+            measure, bpm, start_offset_ms, dur_ms = self.metronome.allocate_next_measure()
         chords = self.sheet_music.get_chords(measure)
         harmonic_context = self.sheet_music.get_harmonic_context(measure)
         is_cadenza = self.sheet_music.is_cadenza(measure) or self.moise.manual_cadenza
@@ -779,13 +1037,11 @@ class LookAheadSyncScheduler:
             self.acoustic_space.update_agent_level(measure, musician.agent_id, avg_vel)
 
         all_events.sort(key=lambda e: (e.timestamp_ms, e.channel, e.midi))
-        self._enqueue_events(all_events)
+        self._last_buffered_event_count = len(all_events)
 
-        now_elapsed_ms = (time.monotonic() - self._server_t0) * 1000.0 if self._server_t0 > 0 else 0.0
-        self._prune_played_events(now_elapsed_ms)
-
+        now_elapsed_ms = self.get_elapsed_ms() if self._server_t0 > 0 else 0.0
         lead_ms = (start_offset_ms - now_elapsed_ms) if self._server_t0 > 0 else (self.PRE_ROLL_LEAD_SEC * 1000.0)
-        norms = self.moise.evaluate_norms(measure, is_cadenza)
+        norms = self.moise.evaluate_norms(measure, is_cadenza, quorum_hold=self.quorum_hold)
 
         bundle = MeasureBundle(
             engine_mode="python_mas",
@@ -806,7 +1062,11 @@ class LookAheadSyncScheduler:
             faulted_agents=sorted(self.moise.faulted_agents),
             compensation_map=dict(self.moise.compensation_map),
             events=all_events,
-            priority_queue_size=len(self.priority_queue),
+            buffered_events_count=len(all_events),
+            dynamic_plateau=self.moise.dynamic_plateau,
+            quorum_hold=self.quorum_hold,
+            healthy_count=self.healthy_instrument_count(),
+            rebuffered=replace_start_offset_ms is not None,
             agent_timings=timings,
             decisions=decisions,
             norms_active=norms,
@@ -837,10 +1097,14 @@ class LookAheadSyncScheduler:
 
             current_playing = 1
             while self.running:
+                if self.paused:
+                    await self._resume_event.wait()
+                    if not self.running:
+                        break
+
                 self._playing_measure = current_playing
                 playing_bundle = self._buffered_bundles[current_playing]
-                elapsed_ms = (time.monotonic() - self._server_t0) * 1000.0
-                self._prune_played_events(elapsed_ms)
+                elapsed_ms = self.get_elapsed_ms()
 
                 await self.broadcast({
                     "type": "measure_playing",
@@ -849,20 +1113,107 @@ class LookAheadSyncScheduler:
                     "engine_mode": playing_bundle.engine_mode,
                     "expected_offset_ms": playing_bundle.measure_start_offset_ms,
                     "server_elapsed_ms": round(elapsed_ms, 2),
-                    "priority_queue_size": len(self.priority_queue),
+                    "buffered_events_count": playing_bundle.buffered_events_count,
                 })
 
                 next_start_wall = self._server_t0 + (
                     (playing_bundle.measure_start_offset_ms + playing_bundle.measure_duration_ms) / 1000.0
                 )
-                remaining_window_ms = max(450.0, (next_start_wall - time.monotonic()) * 1000.0)
 
-                next_bundle = await self._compute_next_measure(available_window_ms=remaining_window_ms)
-                await self.broadcast(next_bundle.model_dump())
+                # Enforce Ensemble Quorum >= 2 BEFORE allocating Measure N+1 ([SYNC-06 / 9-A])
+                held = await self._wait_for_ensemble_quorum(
+                    upcoming_measure=current_playing + 1,
+                    wait_current_end_wall=next_start_wall,
+                )
+                if not self.running:
+                    break
 
-                sleep_sec = next_start_wall - time.monotonic()
-                if sleep_sec > 0:
-                    await asyncio.sleep(sleep_sec)
+                if held:
+                    # Quorum just recovered after HOLD: compute Measure N+1 fresh & re-sync client DAC clocks!
+                    next_bundle = await self._compute_next_measure(
+                        available_window_ms=max(2200.0, self.metronome.measure_duration_ms())
+                    )
+                    resume_offset_ms = next_bundle.measure_start_offset_ms
+                    self._server_t0 = time.monotonic() + self.PRE_ROLL_LEAD_SEC - (resume_offset_ms / 1000.0)
+                    await self.broadcast({
+                        "type": "session_resumed",
+                        "server_elapsed_ms": round(self.get_elapsed_ms(), 2),
+                        "playing_measure": next_bundle.measure,
+                        "bundles": [next_bundle.model_dump()],
+                    })
+                    await asyncio.sleep(self.PRE_ROLL_LEAD_SEC)
+                else:
+                    handled_fault_ver = self._fault_version
+                    remaining_window_ms = max(450.0, (next_start_wall - time.monotonic()) * 1000.0)
+                    next_bundle = await self._compute_next_measure(available_window_ms=remaining_window_ms)
+                    await self.broadcast(next_bundle.model_dump())
+
+                    quorum_rolled_back = False
+                    while self.running:
+                        if self.paused:
+                            await self._resume_event.wait()
+                            if not self.running:
+                                break
+                            next_start_wall = self._server_t0 + (
+                                (playing_bundle.measure_start_offset_ms + playing_bundle.measure_duration_ms) / 1000.0
+                            )
+
+                        # Option B: Event-Driven Speculative Buffer Invalidation / Pre-emptive Re-Buffer
+                        if self._fault_version != handled_fault_ver:
+                            handled_fault_ver = self._fault_version
+                            if self.healthy_instrument_count() < self.moise.MIN_ENSEMBLE_QUORUM:
+                                # Quorum breached mid-measure -> cancel speculative N+1 so HOLD activates cleanly after Measure N
+                                cancelled_m = next_bundle.measure
+                                self.metronome.rollback_to_measure(
+                                    current_playing,
+                                    playing_bundle.measure_start_offset_ms + playing_bundle.measure_duration_ms,
+                                )
+                                self._buffered_bundles.pop(cancelled_m, None)
+                                await self.broadcast({"type": "cancel_measure", "measure": cancelled_m})
+                                quorum_rolled_back = True
+                                break
+
+                            rem_ms = (next_start_wall - time.monotonic()) * 1000.0
+                            if rem_ms >= self.PREEMPTIVE_REBUFFER_MIN_MS:
+                                next_bundle = await self._compute_next_measure(
+                                    available_window_ms=rem_ms,
+                                    replace_measure=(next_bundle.measure, next_bundle.measure_start_offset_ms),
+                                )
+                                await self.broadcast(next_bundle.model_dump())
+
+                        sleep_sec = next_start_wall - time.monotonic()
+                        if sleep_sec <= 0:
+                            break
+                        self._fault_changed_event.clear()
+                        if self._fault_version != handled_fault_ver:
+                            continue
+                        try:
+                            await asyncio.wait_for(self._fault_changed_event.wait(), timeout=min(0.25, sleep_sec))
+                        except asyncio.TimeoutError:
+                            pass
+
+                    if quorum_rolled_back and self.running:
+                        held_after_rb = await self._wait_for_ensemble_quorum(
+                            upcoming_measure=current_playing + 1,
+                            wait_current_end_wall=next_start_wall,
+                        )
+                        if not self.running:
+                            break
+                        next_bundle = await self._compute_next_measure(
+                            available_window_ms=max(2200.0, self.metronome.measure_duration_ms())
+                        )
+                        if held_after_rb:
+                            resume_offset_ms = next_bundle.measure_start_offset_ms
+                            self._server_t0 = time.monotonic() + self.PRE_ROLL_LEAD_SEC - (resume_offset_ms / 1000.0)
+                            await self.broadcast({
+                                "type": "session_resumed",
+                                "server_elapsed_ms": round(self.get_elapsed_ms(), 2),
+                                "playing_measure": next_bundle.measure,
+                                "bundles": [next_bundle.model_dump()],
+                            })
+                            await asyncio.sleep(self.PRE_ROLL_LEAD_SEC)
+                        else:
+                            await self.broadcast(next_bundle.model_dump())
 
                 old_key = current_playing - 4
                 if old_key in self._buffered_bundles:

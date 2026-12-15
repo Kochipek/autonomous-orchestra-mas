@@ -1,33 +1,34 @@
 /*
  * JaCaMo 1.3.1 Master Project: Autonomous Classical Music Orchestra
- * Runs real Jason BDI Agents + CArtAgO Java Artifacts + Moise+ Organisation on JVM
- * Bridged live to Python FastAPI + HarmonyGuardian + PriorityQueue + WebAudioEngine
+ * Runs real Jason BDI Agents + 3 CArtAgO Java Artifacts + Moise+ Organisation on JVM
+ * Bridged live to Python FastAPI + HarmonyGuardian + Measure-Batched WebAudioEngine
  */
 
 mas autonomous_orchestra {
 
     agent maestro : maestro.asl {
-        focus: concert_hall.metronome, concert_hall.acoustic_space
+        focus: concert_hall.metronome, concert_hall.sheet_music, concert_hall.acoustic_space
     }
 
     agent violin1 : violin1.asl {
-        focus: concert_hall.metronome, concert_hall.acoustic_space
+        focus: concert_hall.metronome, concert_hall.sheet_music, concert_hall.acoustic_space
     }
 
     agent violin2 : violin2.asl {
-        focus: concert_hall.metronome, concert_hall.acoustic_space
+        focus: concert_hall.metronome, concert_hall.sheet_music, concert_hall.acoustic_space
     }
 
     agent piano : piano.asl {
-        focus: concert_hall.metronome, concert_hall.acoustic_space
+        focus: concert_hall.metronome, concert_hall.sheet_music, concert_hall.acoustic_space
     }
 
     agent cello : cello.asl {
-        focus: concert_hall.metronome, concert_hall.acoustic_space
+        focus: concert_hall.metronome, concert_hall.sheet_music, concert_hall.acoustic_space
     }
 
     workspace concert_hall {
         artifact metronome      : orchestra.env.MetronomeArtifact("http://127.0.0.1:8000")
+        artifact sheet_music    : orchestra.env.SheetMusicArtifact("Pachelbel - Canon in D")
         artifact acoustic_space : orchestra.env.AcousticSpaceArtifact("http://127.0.0.1:8000")
     }
 
@@ -38,7 +39,7 @@ mas autonomous_orchestra {
 
             group strings : strings_group {
                 players: violin1 concertmaster
-                         violin2 section_leader
+                         violin2 canon_leader
                          cello   instrumentalist
             }
 

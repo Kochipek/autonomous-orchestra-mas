@@ -21,7 +21,7 @@ const AGENT_META = {
   },
   violin_2: {
     label: "Violin2Agent",
-    role: "SectionLeader",
+    role: "CanonLeader",
     group: "StringsGroup",
     duty: "Canon Voice",
     color: "#b84a5b",
@@ -62,10 +62,37 @@ const STAGE_POS = {
 const SVG_NS = "http://www.w3.org/2000/svg";
 const audio = new OrchestraAudioEngine();
 
+function escapeHtml(value) {
+  return String(value ?? "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+
+function getOrCreateTabSessionId() {
+  try {
+    let sid = sessionStorage.getItem("orchestra_session_id");
+    if (!sid) {
+      sid = `tab-${Math.random().toString(36).slice(2, 10)}`;
+      sessionStorage.setItem("orchestra_session_id", sid);
+    }
+    return sid;
+  } catch (_) {
+    return `tab-${Math.random().toString(36).slice(2, 10)}`;
+  }
+}
+
 const state = {
   ws: null,
   connected: false,
   running: false,
+  paused: false,
+  quorumHold: false,
+  sessionId: getOrCreateTabSessionId(),
+  clientRole: "controller",
+  pendingSync: null,
   playingMeasure: 0,
   bufferedMeasure: 0,
   bpm: 72,
@@ -73,15 +100,25 @@ const state = {
   bundles: new Map(),
   currentLookaheadWindowMs: 3333,
   currentLookaheadDeadlineMs: 3093,
-  faultedAgents: new Set(),
-  compensationMap: {},
+  // Separate queued user intent from LIVE playing stage state so stage visuals match audio 100%!
+  queuedFaultedAgents: new Set(),
+  faultedAgents: new Set(),       // LIVE playing measure's faulted agents
+  compensationMap: {},            // LIVE playing measure's compensation map
+  pendingDirective: null,         // Prevents already-buffered N+1 measure from flickering newly clicked button
+  pendingDirectiveSetMeasure: 0,
+  queuedCadenza: null,            // Tracks queued manual Cadenza toggle until live playing measure reflects it
+  liveCadenza: false,
   crisisActive: false,
   harmonyHistory: [],
   lastDriftMs: 0,
+  smoothedDriftMs: 0,
+  pendingDriftCorrectionMs: 0,
   lastRttMs: 0,
   lastAudioLeadMs: 0,
   floatingNotes: [],
   lastNoteSpawnByAgent: { violin_1: 0, violin_2: 0, piano: 0, cello: 0 },
+  bowPhase: 0,
+  lastFramePerf: 0,
 };
 
 const el = {
@@ -101,6 +138,10 @@ const el = {
   syncDot: document.getElementById("syncDot"),
   syncPillText: document.getElementById("syncPillText"),
   engineModePill: document.getElementById("engineModePill"),
+  clientRolePill: document.getElementById("clientRolePill"),
+  syncActionBanner: document.getElementById("syncActionBanner"),
+  syncActionText: document.getElementById("syncActionText"),
+  btnSyncAction: document.getElementById("btnSyncAction"),
   stageStatusPill: document.getElementById("stageStatusPill"),
   maestroBanner: document.getElementById("maestroBanner"),
   maestroDirectiveText: document.getElementById("maestroDirectiveText"),
@@ -114,6 +155,9 @@ const el = {
 
   instrumentList: document.getElementById("instrumentList"),
   btnHealAll: document.getElementById("btnHealAll"),
+  chkUseOllama: document.getElementById("chkUseOllama"),
+  ollamaModelSelect: document.getElementById("ollamaModelSelect"),
+  ollamaStatusPill: document.getElementById("ollamaStatusPill"),
   latencySlider: document.getElementById("latencySlider"),
   latencyValueLabel: document.getElementById("latencyValueLabel"),
   latencyStatusNote: document.getElementById("latencyStatusNote"),
@@ -230,14 +274,16 @@ function initViews() {
 }
 
 function toggleAgentFault(agent) {
-  const currentlyFaulted = state.faultedAgents.has(agent);
-  sendWs({ action: "agent_fault", agent, enabled: !currentlyFaulted });
+  const currentlyQueued = state.queuedFaultedAgents.has(agent);
+  sendWs({ action: "agent_fault", agent, enabled: !currentlyQueued });
 }
 
 /* ==================== WEBSOCKET CLIENT ==================== */
 function connectWs() {
   const proto = location.protocol === "https:" ? "wss" : "ws";
-  const ws = new WebSocket(`${proto}://${location.host}/ws/orchestra`);
+  const ws = new WebSocket(
+    `${proto}://${location.host}/ws/orchestra?session_id=${encodeURIComponent(state.sessionId)}`
+  );
   state.ws = ws;
 
   ws.onopen = () => {
@@ -256,6 +302,119 @@ function connectWs() {
   ws.onmessage = (evt) => {
     handleServerMessage(JSON.parse(evt.data));
   };
+}
+
+function updateClientRoleBadge(role, sessionId) {
+  state.clientRole = role || "controller";
+  if (sessionId) state.sessionId = sessionId;
+  if (!el.clientRolePill) return;
+  el.clientRolePill.style.display = "inline-flex";
+  const isSpectator = state.clientRole === "spectator";
+  el.clientRolePill.textContent = isSpectator ? "Spectator (Read-Only)" : "Controller";
+  el.clientRolePill.className = isSpectator ? "pill brass" : "pill slate";
+  if (el.btnStartStop) el.btnStartStop.disabled = isSpectator;
+  if (el.bpmSlider) el.bpmSlider.disabled = isSpectator;
+  if (el.latencySlider) el.latencySlider.disabled = isSpectator;
+  if (el.chkUseOllama) el.chkUseOllama.disabled = isSpectator;
+  if (el.ollamaModelSelect) el.ollamaModelSelect.disabled = isSpectator;
+}
+
+function updateOllamaBadge(useOllama, model, ollamaOk, ollamaError) {
+  if (el.chkUseOllama) el.chkUseOllama.checked = Boolean(useOllama);
+  if (el.ollamaModelSelect && model) {
+    const exists = Array.from(el.ollamaModelSelect.options).some((o) => o.value === model);
+    if (!exists) {
+      const opt = document.createElement("option");
+      opt.value = model;
+      opt.textContent = model;
+      el.ollamaModelSelect.appendChild(opt);
+    }
+    el.ollamaModelSelect.value = model;
+  }
+  if (!el.ollamaStatusPill) return;
+  if (!useOllama) {
+    el.ollamaStatusPill.textContent = "Simulated AI";
+    el.ollamaStatusPill.className = "pill";
+    el.ollamaStatusPill.title = "Using rule-based Constrained AI simulator";
+  } else if (ollamaOk === false) {
+    el.ollamaStatusPill.textContent = "Ollama Fallback";
+    el.ollamaStatusPill.className = "pill red";
+    el.ollamaStatusPill.title = ollamaError || "Ollama unreachable; instant fallback active";
+  } else {
+    el.ollamaStatusPill.textContent = `Ollama: ${model || "active"}`;
+    el.ollamaStatusPill.className = "pill green";
+    el.ollamaStatusPill.title = "Live local Ollama API enabled";
+  }
+}
+
+function showSyncActionBanner(mode, text, btnText) {
+  if (!el.syncActionBanner) return;
+  el.syncActionBanner.style.display = "flex";
+  el.syncActionBanner.dataset.mode = mode;
+  el.syncActionText.textContent = text;
+  el.btnSyncAction.textContent = btnText;
+}
+
+function hideSyncActionBanner() {
+  if (!el.syncActionBanner) return;
+  el.syncActionBanner.style.display = "none";
+  el.syncActionBanner.dataset.mode = "";
+}
+
+function applyMidStreamSync(msg) {
+  state.running = true;
+  state.paused = Boolean(msg.paused);
+  state.playingMeasure = msg.playing_measure || 1;
+  state.bufferedMeasure = msg.buffered_measure || state.playingMeasure;
+  if (msg.engine_mode) updateEngineBadge(msg.engine_mode, msg.engine_mode === "jacamo_jvm");
+  if (msg.client_role) updateClientRoleBadge(msg.client_role, msg.session_id);
+
+  if (Array.isArray(msg.bundles)) {
+    for (const b of msg.bundles) {
+      state.bundles.set(b.measure, b);
+    }
+  }
+
+  if (state.paused) {
+    audio.pauseSession();
+    showSyncActionBanner(
+      "resume",
+      "Session is paused (sleep / AudioContext suspended). Click Resume to re-synchronize and continue.",
+      "Resume (Resync)"
+    );
+    return;
+  }
+
+  // Check Browser Autoplay Policy: if AudioContext isn't running yet, prompt single-click unlock ([SYNC-05])
+  if (!audio.ctx || audio.ctx.state !== "running") {
+    state.pendingSync = msg;
+    showSyncActionBanner(
+      "unlock",
+      "Live orchestra performance is already in progress. Click to unlock browser audio & sync mid-stream.",
+      "Unlock Audio & Sync"
+    );
+    const active = state.bundles.get(state.playingMeasure);
+    if (active) renderPlayingMeta(active);
+    return;
+  }
+
+  hideSyncActionBanner();
+  audio.syncAnchor(msg.server_elapsed_ms || 0, state.lastRttMs || 0);
+  if (Array.isArray(msg.bundles)) {
+    for (const b of msg.bundles) {
+      audio.scheduleMeasureBundle(b);
+    }
+    const active = state.bundles.get(state.playingMeasure) || msg.bundles[0];
+    if (active) {
+      renderPlayingMeta(active);
+      renderDecisions(active);
+      renderNorms(active);
+      renderPqTable(active);
+    }
+  }
+  updatePlayButton();
+  el.stageStatusPill.textContent = "Live Performance (Synced)";
+  el.stageStatusPill.className = "pill green";
 }
 
 function sendWs(payload) {
@@ -287,13 +446,22 @@ function handleServerMessage(msg) {
       }
       break;
 
+    case "client_role":
+      updateClientRoleBadge(msg.role, msg.session_id);
+      if (msg.message) showToast(msg.message);
+      break;
+
     case "state_snapshot":
       state.running = msg.running;
+      state.paused = Boolean(msg.paused);
       state.bpm = msg.bpm;
       state.baseBpm = msg.base_bpm || msg.bpm;
+      state.queuedFaultedAgents = new Set(msg.faulted_agents || []);
       state.faultedAgents = new Set(msg.faulted_agents || []);
       state.compensationMap = msg.compensation_map || {};
       updateEngineBadge(msg.engine_mode, msg.jacamo_connected);
+      updateClientRoleBadge(msg.client_role || "controller", msg.session_id);
+      updateOllamaBadge(msg.use_ollama, msg.ollama_model, msg.ollama_ok, msg.ollama_error);
       el.bpmSlider.value = Math.round(state.baseBpm);
       el.bpmSliderLabel.textContent = `${Math.round(state.baseBpm)} BPM`;
       el.latencySlider.value = msg.simulated_latency_ms;
@@ -304,13 +472,70 @@ function handleServerMessage(msg) {
       syncFaultVisuals();
       break;
 
+    case "session_sync":
+      applyMidStreamSync(msg);
+      break;
+
+    case "session_paused":
+      state.paused = true;
+      audio.pauseSession();
+      el.stageStatusPill.textContent = "Paused";
+      el.stageStatusPill.className = "pill brass";
+      showSyncActionBanner(
+        "resume",
+        msg.reason || "Session paused due to sleep or audio suspension.",
+        state.clientRole === "controller" ? "Resume (Resync)" : "Paused by Controller"
+      );
+      if (el.btnSyncAction) el.btnSyncAction.disabled = state.clientRole !== "controller";
+      break;
+
+    case "quorum_hold":
+      state.quorumHold = Boolean(msg.active);
+      if (state.quorumHold) {
+        audio.pauseSession();
+        el.stageStatusPill.textContent = "Maestro HOLD (Quorum < 2)";
+        el.stageStatusPill.className = "pill red";
+        el.maestroDirectiveText.textContent = msg.directive || "Ensemble quorum (<2 healthy) breached — paused.";
+        el.maestroMoodPill.textContent = "quorum_hold";
+        el.maestroMoodPill.className = "pill red";
+        el.maestroBanner.classList.add("crisis");
+        showSyncActionBanner(
+          "repair_quorum",
+          msg.directive || "MaestroAgent HOLD: Repair instruments until at least 2 musicians are healthy to resume.",
+          state.clientRole === "controller" ? "Repair All & Resume" : "Waiting for Controller"
+        );
+        if (el.btnSyncAction) el.btnSyncAction.disabled = state.clientRole !== "controller";
+        showToast(msg.directive || "MaestroAgent HOLD/STANDBY: Ensemble quorum (<2) breached.", true);
+      } else {
+        hideSyncActionBanner();
+        if (el.btnSyncAction) el.btnSyncAction.disabled = false;
+        showToast(msg.directive || "Ensemble quorum restored — resuming performance.");
+      }
+      break;
+
+    case "session_resumed":
+      state.paused = false;
+      state.quorumHold = false;
+      if (el.btnSyncAction) el.btnSyncAction.disabled = false;
+      applyMidStreamSync({ ...msg, paused: false, running: true });
+      showToast("Session resumed and audio clocks re-synchronized.");
+      break;
+
     case "session_started":
       state.running = true;
+      state.paused = false;
+      state.pendingSync = null;
+      hideSyncActionBanner();
       state.bundles.clear();
       state.harmonyHistory = [];
+      state.queuedFaultedAgents.clear();
       state.faultedAgents.clear();
       state.compensationMap = {};
+      state.pendingDirective = null;
+      state.queuedCadenza = null;
+      state.liveCadenza = false;
       state.crisisActive = false;
+      syncDirectiveButtons("normal");
       state.playingMeasure = 1;
       state.bufferedMeasure = 1;
       updateEngineBadge(msg.engine_mode, msg.engine_mode === "jacamo_jvm");
@@ -326,8 +551,16 @@ function handleServerMessage(msg) {
 
     case "session_stopped":
       state.running = false;
+      state.paused = false;
+      state.pendingSync = null;
+      state.pendingDirective = null;
+      state.queuedCadenza = null;
+      state.liveCadenza = false;
+      hideSyncActionBanner();
       audio.stopSession();
       updatePlayButton();
+      syncDirectiveButtons("normal");
+      syncCadenzaButton();
       el.stageStatusPill.textContent = "Stopped";
       el.stageStatusPill.className = "pill";
       el.syncPillText.textContent = "Server connected";
@@ -361,11 +594,19 @@ function handleServerMessage(msg) {
       handleMeasureBundle(msg);
       break;
 
+    case "cancel_measure":
+      if (typeof msg.measure === "number") {
+        audio.cancelMeasure(msg.measure);
+        state.bundles.delete(msg.measure);
+      }
+      break;
+
     case "measure_playing": {
       state.playingMeasure = msg.measure;
       const drift = audio.getElapsedMs() - msg.server_elapsed_ms;
       state.lastDriftMs = drift;
-      el.pqCountPill.textContent = `PriorityQueue: ${msg.priority_queue_size} events`;
+      const evCount = msg.buffered_events_count ?? msg.priority_queue_size ?? 0;
+      el.pqCountPill.textContent = `Measure Bundle: ${evCount} events`;
       updateSyncPill();
       const b = state.bundles.get(msg.measure);
       if (b) renderPlayingMeta(b);
@@ -376,24 +617,75 @@ function handleServerMessage(msg) {
       const rtt = performance.now() - msg.client_ts;
       state.lastRttMs = rtt;
       updateEngineBadge(msg.engine_mode, msg.jacamo_connected);
-      if (state.running && msg.server_elapsed_ms > 0) {
+      if (state.running && !state.paused && !state.quorumHold && audio.isPlaying && msg.server_elapsed_ms > 0) {
         const estServer = msg.server_elapsed_ms + rtt / 2.0;
-        state.lastDriftMs = audio.getElapsedMs() - estServer;
+        const rawDrift = audio.getElapsedMs() - estServer;
+        state.lastDriftMs = rawDrift;
         updateSyncPill();
+
+        // Edge Case 4 ([SYNC-04]): huge jump (>2000 ms, e.g. OS sleep) -> auto-pause cleanly
+        if (Math.abs(rawDrift) > 2000 && state.clientRole === "controller") {
+          sendWs({
+            action: "pause",
+            reason: `Large clock jump detected (${Math.round(rawDrift)} ms, likely OS sleep). Paused safely.`,
+          });
+        } else if (rtt < 150) {
+          // Client-side EWMA drift filter + gentle measure-boundary micro-alignment ([SYNC-02 / 8-A])
+          state.smoothedDriftMs = 0.35 * rawDrift + 0.65 * state.smoothedDriftMs;
+          if (Math.abs(state.smoothedDriftMs) >= 40) {
+            state.pendingDriftCorrectionMs = Math.max(-15, Math.min(15, state.smoothedDriftMs * 0.5));
+          } else {
+            state.pendingDriftCorrectionMs = 0;
+          }
+        }
       }
       break;
     }
 
     case "control_ack":
       if (Array.isArray(msg.faulted_agents)) {
-        state.faultedAgents = new Set(msg.faulted_agents);
+        // Option B: Instant 0 ms fault silence + live stage lock for newly faulted agents;
+        // Repairs stay cleanly queued until the pre-emptively re-buffered Measure N+1 downbeat!
+        const nextFaulted = new Set(msg.faulted_agents);
+        state.queuedFaultedAgents = nextFaulted;
+
+        for (const id of INSTRUMENTS) {
+          if (nextFaulted.has(id)) {
+            audio.setFaultMuted(id, true);
+            state.faultedAgents.add(id);
+            const fill = document.getElementById(`vuFill-${id}`);
+            const val = document.getElementById(`vuVal-${id}`);
+            const strip = document.getElementById(`instStrip-${id}`);
+            const statusPill = document.getElementById(`instStatus-${id}`);
+            if (fill) fill.style.width = "0%";
+            if (val) val.textContent = "vel 0";
+            if (strip) {
+              strip.classList.add("faulted");
+              strip.classList.remove("compensating");
+            }
+            if (statusPill) {
+              statusPill.textContent = "Faulted (vel=0)";
+              statusPill.className = "pill red";
+            }
+          } else if (!state.running) {
+            audio.setFaultMuted(id, false);
+            state.faultedAgents.delete(id);
+          }
+        }
         syncFaultVisuals();
       }
+      if (typeof msg.use_ollama === "boolean") {
+        updateOllamaBadge(msg.use_ollama, msg.ollama_model, null, null);
+      }
       if (typeof msg.manual_cadenza === "boolean") {
-        el.btnCadenza.classList.toggle("active", msg.manual_cadenza);
+        state.queuedCadenza = msg.manual_cadenza;
+        if (!state.running) {
+          state.liveCadenza = msg.manual_cadenza;
+        }
+        syncCadenzaButton();
       }
       if (msg.message) {
-        const isDanger = msg.action === "agent_fault" && msg.enabled === true;
+        const isDanger = (msg.action === "agent_fault" && msg.enabled === true) || Boolean(msg.rejected);
         showToast(msg.message, isDanger);
       }
       break;
@@ -451,12 +743,18 @@ function updateAgentLiveStage(msg) {
 function handleMeasureBundle(bundle) {
   state.bundles.set(bundle.measure, bundle);
   state.bufferedMeasure = bundle.measure;
-  state.crisisActive = bundle.crisis_active;
-  state.faultedAgents = new Set(bundle.faulted_agents || []);
-  state.compensationMap = bundle.compensation_map || {};
+  // NOTE: Do NOT mutate LIVE stage faultedAgents / compensationMap here because `bundle` is FUTURE Measure N+1!
+  // Live stage visuals are strictly updated in renderPlayingMeta(playingBundle) when audio actually plays.
 
   for (const k of state.bundles.keys()) {
     if (k < bundle.measure - 5) state.bundles.delete(k);
+  }
+
+  // Apply queued client-side EWMA drift micro-alignment strictly on measure boundary ([SYNC-02 / 8-A])
+  if (Math.abs(state.pendingDriftCorrectionMs) >= 1 && audio.isPlaying) {
+    audio.nudgeAnchorMs(state.pendingDriftCorrectionMs);
+    state.smoothedDriftMs -= state.pendingDriftCorrectionMs;
+    state.pendingDriftCorrectionMs = 0;
   }
 
   const { leadMs } = audio.scheduleMeasureBundle(bundle);
@@ -465,10 +763,15 @@ function handleMeasureBundle(bundle) {
 
   const effectiveLead = Math.max(0, Math.round(leadMs || bundle.lookahead_lead_ms));
   el.lookaheadProgressFill.style.width = "100%";
-  el.tlLookaheadMeta.textContent = `Measure ${bundle.measure} queued (${bundle.events.length} MIDI notes)`;
+  el.tlLookaheadMeta.textContent = bundle.rebuffered
+    ? `Measure ${bundle.measure} RE-BUFFERED (${bundle.events.length} MIDI notes · Option B)`
+    : `Measure ${bundle.measure} buffered (${bundle.events.length} MIDI notes)`;
   el.tlLookaheadLead.textContent = `+${effectiveLead} ms`;
   el.tlLookaheadLead.style.color = effectiveLead > 450 ? "var(--forest)" : "var(--amber)";
-  el.pqCountPill.textContent = `PriorityQueue: ${bundle.priority_queue_size} events`;
+  el.pqCountPill.textContent = `Measure Bundle: ${bundle.buffered_events_count ?? bundle.events.length} events`;
+  if (bundle.rebuffered) {
+    showToast(`Pre-emptive Re-Buffer: Measure ${bundle.measure} updated live for instant recovery (+${effectiveLead} ms lead).`);
+  }
 
   const scaleMs = Math.max(state.currentLookaheadWindowMs, bundle.measure_duration_ms);
   for (const tim of bundle.agent_timings) {
@@ -516,7 +819,6 @@ function handleMeasureBundle(bundle) {
   renderNorms(bundle);
   renderHarmonyLogs(bundle);
   renderPqTable(bundle);
-  syncFaultVisuals();
 
   if (bundle.measure === 1) {
     renderPlayingMeta(bundle);
@@ -524,6 +826,18 @@ function handleMeasureBundle(bundle) {
 }
 
 function renderPlayingMeta(bundle) {
+  // Lock LIVE stage visuals & audio fault mutes strictly to the PLAYING measure!
+  // Preserve any mid-measure newly snapped agent that was muted at 0 ms before this bundle was built.
+  state.crisisActive = Boolean(bundle.crisis_active);
+  const combinedFaulted = new Set(bundle.faulted_agents || []);
+  for (const qId of state.queuedFaultedAgents) {
+    combinedFaulted.add(qId);
+  }
+  state.faultedAgents = combinedFaulted;
+  state.compensationMap = bundle.compensation_map || {};
+  audio.syncFaultMutes(Array.from(combinedFaulted));
+  syncFaultVisuals();
+
   el.kpiPlayingMeasure.textContent = `M${bundle.measure}`;
   el.kpiCycleText.textContent = `(${bundle.cycle_measure}/16)`;
   el.kpiBpm.textContent = `${bundle.bpm.toFixed(1)} BPM`;
@@ -536,6 +850,22 @@ function renderPlayingMeta(bundle) {
   el.maestroMoodPill.className = `pill ${bundle.crisis_active ? "red" : "brass"}`;
   el.maestroBanner.classList.toggle("crisis", bundle.crisis_active);
 
+  // Sync segmented directive buttons with real backend conductor_mood & dynamic_plateau ([ORG-04 / 4-A])
+  // Show "(Queued...)" on freshly clicked directive until the affected measure actually starts playing!
+  const activeDir = resolveActiveDirective(bundle);
+  if (state.pendingDirective) {
+    if (activeDir === state.pendingDirective || bundle.measure >= state.pendingDirectiveSetMeasure + 3) {
+      state.pendingDirective = null;
+    }
+  }
+  syncDirectiveButtons(activeDir);
+
+  state.liveCadenza = Boolean(bundle.is_cadenza);
+  if (state.queuedCadenza !== null && state.liveCadenza === state.queuedCadenza) {
+    state.queuedCadenza = null;
+  }
+  syncCadenzaButton();
+
   if (bundle.crisis_active) {
     el.stageStatusPill.textContent = "Moise+ Crisis Recovery";
     el.stageStatusPill.className = "pill red";
@@ -547,7 +877,7 @@ function renderPlayingMeta(bundle) {
   const compHelpers = new Set(Object.values(bundle.compensation_map || {}));
   for (const id of INSTRUMENTS) {
     const vel = bundle.acoustic_summary[id] ?? 0;
-    const isFaulted = (bundle.faulted_agents || []).includes(id);
+    const isFaulted = state.faultedAgents.has(id);
     const isComp = compHelpers.has(id);
 
     const fill = document.getElementById(`vuFill-${id}`);
@@ -579,22 +909,84 @@ function renderPlayingMeta(bundle) {
   }
 }
 
+const DIRECTIVE_BASE_LABELS = {
+  normal: "Normal",
+  crescendo: "Crescendo (+15)",
+  diminuendo: "Diminuendo",
+  dramatic: "Dramatic",
+};
+
+function resolveActiveDirective(bundle) {
+  if (!bundle) return "normal";
+  const mood = bundle.conductor_mood;
+  if (mood === "crescendo" || mood === "forte_plateau") return "crescendo";
+  if (mood === "diminuendo" || mood === "piano_plateau") return "diminuendo";
+  if (mood === "dramatic") return "dramatic";
+  // Orthogonal states (cadenza / crisis_recovery / serene): preserve underlying dynamic plateau
+  const plateau = Number(bundle.dynamic_plateau || 0);
+  if (plateau > 0) return "crescendo";
+  if (plateau < 0) return "diminuendo";
+  return "normal";
+}
+
+function syncDirectiveButtons(liveActiveDir) {
+  const effectiveLive = liveActiveDir || "normal";
+  document.querySelectorAll("[data-directive]").forEach((b) => {
+    const dir = b.getAttribute("data-directive");
+    if (dir === "cadenza_toggle") return;
+    const baseLabel = DIRECTIVE_BASE_LABELS[dir] || dir;
+    const isQueued = Boolean(state.running && state.pendingDirective === dir && effectiveLive !== dir);
+    const isActive = state.running ? dir === effectiveLive : dir === (state.pendingDirective || effectiveLive);
+    b.classList.toggle("active", isActive && !isQueued);
+    b.classList.toggle("queued", isQueued);
+    b.textContent = isQueued ? `${baseLabel} (Queued...)` : baseLabel;
+  });
+}
+
+function syncCadenzaButton() {
+  if (!el.btnCadenza) return;
+  const isQueued = state.running && state.queuedCadenza !== null && state.queuedCadenza !== state.liveCadenza;
+  el.btnCadenza.classList.toggle("active", state.liveCadenza && !isQueued);
+  el.btnCadenza.classList.toggle("queued", isQueued);
+  if (isQueued) {
+    el.btnCadenza.textContent = state.queuedCadenza ? "Cadenza (Queued...)" : "Cadenza Off (Queued...)";
+  } else {
+    el.btnCadenza.textContent = "Cadenza Perm.";
+  }
+}
+
 /* ==================== STAGE FAULTS & COMPENSATION ARCS ==================== */
+function syncFaultButtons() {
+  const anyQueuedOrLive = state.queuedFaultedAgents.size > 0 || state.faultedAgents.size > 0;
+  el.btnHealAll.style.display = anyQueuedOrLive ? "inline-flex" : "none";
+
+  for (const id of INSTRUMENTS) {
+    const meta = AGENT_META[id];
+    const isQueued = state.queuedFaultedAgents.has(id);
+    const isLive = state.faultedAgents.has(id);
+    const btn = document.getElementById(`btnFault-${id}`);
+    if (!btn) continue;
+
+    btn.classList.toggle("is-faulted", isQueued);
+    if (isQueued && !isLive && state.running) {
+      btn.textContent = "Fault Queued...";
+    } else if (!isQueued && isLive && state.running) {
+      btn.textContent = "Repair Queued...";
+    } else {
+      btn.textContent = isQueued ? "Repair" : meta.faultVerb;
+    }
+  }
+}
+
 function syncFaultVisuals() {
   const compMap = state.compensationMap || {};
   const helpers = new Set(Object.values(compMap));
-  el.btnHealAll.style.display = state.faultedAgents.size > 0 ? "inline-flex" : "none";
+  syncFaultButtons();
 
   for (const id of INSTRUMENTS) {
     const meta = AGENT_META[id];
     const isFaulted = state.faultedAgents.has(id);
     const isComp = !isFaulted && helpers.has(id);
-
-    const btn = document.getElementById(`btnFault-${id}`);
-    if (btn) {
-      btn.classList.toggle("is-faulted", isFaulted);
-      btn.textContent = isFaulted ? "Repair" : meta.faultVerb;
-    }
 
     const stageGroup = document.getElementById(`stage-${id}`);
     const faultMark = document.getElementById(`fault-${id}`);
@@ -672,23 +1064,26 @@ function drawCompensationArcs(compMap) {
   }
 }
 
-/* ==================== TABBED INSPECTOR PANELS ==================== */
+/* ==================== TABBED INSPECTOR PANELS (XSS-Safe [QUAL-01]) ==================== */
 function renderDecisions(bundle) {
   el.decisionsMeasurePill.textContent = `Measure ${bundle.measure}`;
   el.decisionsGrid.innerHTML = bundle.decisions
     .map((d) => {
       const m = AGENT_META[d.agent] || { label: d.agent, color: "#1e1c19" };
-      const orn = d.decision.ornamentation !== "none" ? `<span class="pill brass">${d.decision.ornamentation}</span>` : "";
+      const orn =
+        d.decision.ornamentation !== "none"
+          ? `<span class="pill brass">${escapeHtml(d.decision.ornamentation)}</span>`
+          : "";
       return `
         <div class="dec-card">
           <div class="dec-head">
-            <strong style="color:${m.color}">${m.label} <span style="font-weight:400; color:var(--muted);">(${d.role})</span></strong>
+            <strong style="color:${m.color}">${escapeHtml(m.label)} <span style="font-weight:400; color:var(--muted);">(${escapeHtml(d.role)})</span></strong>
             ${orn}
           </div>
           <div class="dec-params mono">
-            vel ${d.decision.velocity_adjustment} · ${d.decision.articulation} · oct ${d.decision.octave_shift}
+            vel ${escapeHtml(d.decision.velocity_adjustment)} · ${escapeHtml(d.decision.articulation)} · oct ${escapeHtml(d.decision.octave_shift)}
           </div>
-          <div class="dec-reason">${d.decision.reasoning}</div>
+          <div class="dec-reason">${escapeHtml(d.decision.reasoning)}</div>
         </div>
       `;
     })
@@ -704,13 +1099,13 @@ function renderNorms(bundle) {
           : n.norm_type === "permission"
           ? "norm-row permission"
           : "norm-row";
-      const rem = n.remaining_measures ? ` <span class="pill brass">${n.remaining_measures} bar(s)</span>` : "";
+      const rem = n.remaining_measures ? ` <span class="pill brass">${escapeHtml(n.remaining_measures)} bar(s)</span>` : "";
       return `
         <div class="${cls}">
           <div style="font-weight:700; margin-bottom:2px;">
-            ${n.norm_type.toUpperCase()} · ${n.norm_id} (${n.role}) ${rem}
+            ${escapeHtml(String(n.norm_type || "").toUpperCase())} · ${escapeHtml(n.norm_id)} (${escapeHtml(n.role)}) ${rem}
           </div>
-          <div style="color:var(--ink-soft);">${n.description}</div>
+          <div style="color:var(--ink-soft);">${escapeHtml(n.description)}</div>
         </div>
       `;
     })
@@ -726,9 +1121,9 @@ function renderHarmonyLogs(bundle) {
     .map(
       (h) => `
       <div class="harmony-row">
-        <strong>Measure ${h.measure} · ${AGENT_META[h.agent]?.label || h.agent}</strong>:
-        <span class="mono">${h.original_note} → ${h.corrected_note}</span>
-        <div style="color:var(--ink-soft); font-size:0.75rem; margin-top:2px;">${h.reason}</div>
+        <strong>Measure ${escapeHtml(h.measure)} · ${escapeHtml(AGENT_META[h.agent]?.label || h.agent)}</strong>:
+        <span class="mono">${escapeHtml(h.original_note)} → ${escapeHtml(h.corrected_note)}</span>
+        <div style="color:var(--ink-soft); font-size:0.75rem; margin-top:2px;">${escapeHtml(h.reason)}</div>
       </div>
     `
     )
@@ -747,7 +1142,7 @@ function renderPqTable(bundle) {
       let tag = `<span class="pill">base_score</span>`;
       if (ev.compensated) {
         const who = AGENT_META[ev.compensated_for]?.label || "peer";
-        tag = `<span class="pill slate">Compensating ${who}</span>`;
+        tag = `<span class="pill slate">Compensating ${escapeHtml(who)}</span>`;
       } else if (ev.harmony_corrected) {
         tag = `<span class="pill green">HarmonyGuardian Fix</span>`;
       } else if (ev.is_ornament) {
@@ -756,10 +1151,10 @@ function renderPqTable(bundle) {
       return `
         <tr>
           <td>${(ev.timestamp_ms / 1000).toFixed(3)} s</td>
-          <td>Ch ${ev.channel}</td>
-          <td style="color:${meta.color}; font-weight:700;">${meta.label}</td>
-          <td>${ev.note_name}</td>
-          <td>${ev.velocity}</td>
+          <td>Ch ${escapeHtml(ev.channel)}</td>
+          <td style="color:${meta.color}; font-weight:700;">${escapeHtml(meta.label)}</td>
+          <td>${escapeHtml(ev.note_name)}</td>
+          <td>${escapeHtml(ev.velocity)}</td>
           <td>${tag}</td>
         </tr>
       `;
@@ -847,7 +1242,11 @@ function animateConcertStage(elapsedMs, playingBundle) {
   }
 
   const nowPerf = performance.now();
-  const bowWave = Math.sin((elapsedMs / 1000) * Math.PI * (playingBundle.bpm / 60));
+  const dtSec = state.lastFramePerf > 0 ? Math.min(0.1, (nowPerf - state.lastFramePerf) / 1000.0) : 0.016;
+  state.lastFramePerf = nowPerf;
+  // Continuous phase integration prevents bow teleport/jitter when BPM changes ([SYNC-07])
+  state.bowPhase += dtSec * Math.PI * (playingBundle.bpm / 60.0);
+  const bowWave = Math.sin(state.bowPhase);
 
   for (const id of INSTRUMENTS) {
     const vel = activeVel[id];
@@ -878,15 +1277,27 @@ function animateConcertStage(elapsedMs, playingBundle) {
   }
 }
 
+function findPlayingBundleByAudioClock(elapsedMs) {
+  // Lock active visual bundle directly to hardware DAC clock elapsedMs ([SYNC-07])
+  for (const b of state.bundles.values()) {
+    const start = b.measure_start_offset_ms;
+    const end = start + b.measure_duration_ms;
+    if (elapsedMs >= start && elapsedMs < end) {
+      return b;
+    }
+  }
+  return state.bundles.get(state.playingMeasure);
+}
+
 function renderFrame() {
   requestAnimationFrame(renderFrame);
-  const elapsedMs = state.running && audio.isPlaying ? audio.getElapsedMs() : 0;
-  const playingBundle = state.bundles.get(state.playingMeasure);
+  const elapsedMs = state.running && !state.paused && audio.isPlaying ? audio.getElapsedMs() : 0;
+  const playingBundle = findPlayingBundleByAudioClock(elapsedMs);
 
   animateConcertStage(elapsedMs, playingBundle);
   drawPianoRoll(elapsedMs);
 
-  if (!state.running || !audio.isPlaying || !playingBundle) return;
+  if (!state.running || state.paused || !audio.isPlaying || !playingBundle) return;
 
   const localMs = elapsedMs - playingBundle.measure_start_offset_ms;
   const pct = Math.max(0, Math.min(100, (localMs / playingBundle.measure_duration_ms) * 100));
@@ -1055,6 +1466,47 @@ el.btnHealAll.addEventListener("click", () => {
   sendWs({ action: "heal_all" });
 });
 
+if (el.chkUseOllama) {
+  el.chkUseOllama.addEventListener("change", () => {
+    sendWs({
+      action: "set_ollama",
+      use_ollama: el.chkUseOllama.checked,
+      ollama_model: el.ollamaModelSelect ? el.ollamaModelSelect.value : "qwen2.5:3b",
+    });
+  });
+}
+
+if (el.ollamaModelSelect) {
+  el.ollamaModelSelect.addEventListener("change", () => {
+    sendWs({
+      action: "set_ollama",
+      use_ollama: el.chkUseOllama ? el.chkUseOllama.checked : false,
+      ollama_model: el.ollamaModelSelect.value,
+    });
+  });
+}
+
+if (el.btnSyncAction) {
+  el.btnSyncAction.addEventListener("click", async () => {
+    await audio.ensureContext();
+    const mode = el.syncActionBanner?.dataset.mode;
+    if (mode === "resume") {
+      sendWs({ action: "resume" });
+    } else if (mode === "repair_quorum") {
+      sendWs({ action: "heal_all" });
+    } else {
+      sendWs({ action: "request_sync" });
+    }
+  });
+}
+
+// Detect AudioContext suspension (OS sleep / device interruption) -> auto-pause cleanly ([SYNC-04])
+audio.onContextStateChange = (ctxState) => {
+  if (state.running && !state.paused && ctxState !== "running" && state.clientRole === "controller") {
+    sendWs({ action: "pause", reason: `Browser AudioContext changed to "${ctxState}" — paused safely.` });
+  }
+};
+
 el.latencySlider.addEventListener("input", () => {
   const val = Number(el.latencySlider.value);
   el.latencyValueLabel.textContent = `${val} ms`;
@@ -1084,11 +1536,14 @@ document.querySelectorAll("[data-directive]").forEach((btn) => {
   btn.addEventListener("click", () => {
     const dir = btn.getAttribute("data-directive");
     if (dir !== "cadenza_toggle") {
-      document.querySelectorAll("[data-directive]").forEach((b) => {
-        if (b.getAttribute("data-directive") !== "cadenza_toggle") {
-          b.classList.toggle("active", b === btn);
-        }
-      });
+      state.pendingDirective = dir;
+      state.pendingDirectiveSetMeasure = state.playingMeasure || 1;
+      const curBundle = state.bundles.get(state.playingMeasure);
+      const liveDir = resolveActiveDirective(curBundle);
+      if (state.running && dir === liveDir) {
+        state.pendingDirective = null;
+      }
+      syncDirectiveButtons(liveDir);
     }
     sendWs({ action: "directive", directive: dir });
   });

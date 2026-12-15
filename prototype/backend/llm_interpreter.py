@@ -19,26 +19,51 @@ class LLMInterpreter:
     def __init__(
         self,
         ollama_url: str = "http://localhost:11434/api/generate",
-        ollama_model: str = "llama3",
+        ollama_model: str = "qwen2.5:3b",
+        random_seed: Optional[int] = None,
     ) -> None:
         self.ollama_url = ollama_url
         self.ollama_model = ollama_model
-        self.use_ollama: bool = False
+        self.use_ollama: bool = True
         self.simulated_latency_ms: int = 320
         self.latency_jitter_ms: int = 110
+        self.random_seed: Optional[int] = random_seed
+        self._rng = random.Random(random_seed)
+        self._http_client: Optional[httpx.AsyncClient] = None
+        self.last_ollama_ok: Optional[bool] = None
+        self.last_ollama_error: Optional[str] = None
+
+    def _get_http_client(self) -> httpx.AsyncClient:
+        if self._http_client is None or self._http_client.is_closed:
+            self._http_client = httpx.AsyncClient(
+                limits=httpx.Limits(max_connections=10, max_keepalive_connections=6)
+            )
+        return self._http_client
+
+    async def aclose(self) -> None:
+        if self._http_client is not None and not self._http_client.is_closed:
+            await self._http_client.aclose()
+            self._http_client = None
 
     def configure(
         self,
         simulated_latency_ms: Optional[int] = None,
         use_ollama: Optional[bool] = None,
         ollama_model: Optional[str] = None,
+        random_seed: Optional[int] = None,
     ) -> None:
         if simulated_latency_ms is not None:
             self.simulated_latency_ms = max(40, min(4000, int(simulated_latency_ms)))
         if use_ollama is not None:
             self.use_ollama = bool(use_ollama)
+            if not self.use_ollama:
+                self.last_ollama_ok = None
+                self.last_ollama_error = None
         if ollama_model:
-            self.ollama_model = ollama_model
+            self.ollama_model = ollama_model.strip()
+        if random_seed is not None:
+            self.random_seed = random_seed
+            self._rng = random.Random(random_seed)
 
     async def interpret(
         self,
@@ -52,9 +77,12 @@ class LLMInterpreter:
         velocity_obligation: int,
         can_ornament: bool,
         compensating_targets: List[str],
+        timeout_sec: Optional[float] = None,
     ) -> Tuple[AgentDecisionDetail, str]:
+        ollama_failed = False
         if self.use_ollama:
             try:
+                effective_timeout = max(0.25, timeout_sec if timeout_sec is not None else 2.2)
                 decision = await self._query_ollama(
                     agent=agent,
                     role=role,
@@ -62,17 +90,25 @@ class LLMInterpreter:
                     harmonic_context=harmonic_context,
                     conductor_directive=conductor_directive,
                     acoustic_feedback=acoustic_feedback,
+                    velocity_obligation=velocity_obligation,
                     can_ornament=can_ornament,
                     compensating_targets=compensating_targets,
+                    timeout_sec=effective_timeout,
                 )
+                self.last_ollama_ok = True
+                self.last_ollama_error = None
                 return decision, "ollama"
-            except Exception:
-                pass
+            except Exception as exc:
+                self.last_ollama_ok = False
+                self.last_ollama_error = str(exc)[:140]
+                ollama_failed = True
 
-        jitter = random.uniform(-self.latency_jitter_ms, self.latency_jitter_ms)
-        agent_bias = {"violin_1": 1.10, "piano": 1.05, "violin_2": 0.94, "cello": 0.86}.get(agent, 1.0)
-        delay_sec = max(0.035, ((self.simulated_latency_ms * agent_bias) + jitter) / 1000.0)
-        await asyncio.sleep(delay_sec)
+        # Skip simulated sleep when falling back immediately from a failed Ollama call!
+        if not ollama_failed:
+            jitter = self._rng.uniform(-self.latency_jitter_ms, self.latency_jitter_ms)
+            agent_bias = {"violin_1": 1.10, "piano": 1.05, "violin_2": 0.94, "cello": 0.86}.get(agent, 1.0)
+            delay_sec = max(0.035, ((self.simulated_latency_ms * agent_bias) + jitter) / 1000.0)
+            await asyncio.sleep(delay_sec)
 
         decision = self._constrained_reasoning(
             agent=agent,
@@ -83,8 +119,9 @@ class LLMInterpreter:
             velocity_obligation=velocity_obligation,
             can_ornament=can_ornament,
             compensating_targets=compensating_targets,
+            rng=self._rng,
         )
-        return decision, "constrained_ai"
+        return decision, ("ollama_fallback" if ollama_failed else "constrained_ai")
 
     async def _query_ollama(
         self,
@@ -94,32 +131,45 @@ class LLMInterpreter:
         harmonic_context: str,
         conductor_directive: str,
         acoustic_feedback: Dict[str, int],
+        velocity_obligation: int,
         can_ornament: bool,
         compensating_targets: List[str],
+        timeout_sec: float = 2.2,
     ) -> AgentDecisionDetail:
+        obl_str = (
+            f"+{velocity_obligation} minimum (Moise+ crescendo obligation)"
+            if velocity_obligation > 0
+            else (
+                f"{velocity_obligation} maximum (Moise+ diminuendo obligation)"
+                if velocity_obligation < 0
+                else "none"
+            )
+        )
         prompt = (
             "You are an autonomous classical orchestra BDI musician agent. Return ONLY valid JSON.\n"
             f"Agent: {AGENT_DISPLAY_NAMES.get(agent, agent)}, Role: {role}, Measure: {measure}, Harmony: {harmonic_context}\n"
             f"MaestroAgent Directive: {conductor_directive}\n"
+            f"Moise+ Velocity Obligation: {obl_str}\n"
             f"AcousticSpaceArtifact Feedback: {json.dumps(acoustic_feedback)}\n"
             f"Cadenza Permission: {can_ornament}, Compensation Targets: {compensating_targets}\n"
             'JSON schema: {"velocity_adjustment": "+8", "articulation": "legato_vibrato", '
             '"octave_shift": 0, "ornamentation": "none", "reasoning": "Concise English reasoning"}'
         )
-        async with httpx.AsyncClient(timeout=2.2) as client:
-            resp = await client.post(
-                self.ollama_url,
-                json={"model": self.ollama_model, "prompt": prompt, "stream": False, "format": "json"},
-            )
-            resp.raise_for_status()
-            parsed = json.loads(resp.json().get("response", "{}"))
-            return AgentDecisionDetail(
-                velocity_adjustment=str(parsed.get("velocity_adjustment", "+0")),
-                articulation=str(parsed.get("articulation", "legato")),
-                octave_shift=max(-1, min(1, int(parsed.get("octave_shift", 0)))),
-                ornamentation=str(parsed.get("ornamentation", "none")) if can_ornament else "none",
-                reasoning=str(parsed.get("reasoning", "Ollama LLM interpretation applied.")),
-            )
+        client = self._get_http_client()
+        resp = await client.post(
+            self.ollama_url,
+            json={"model": self.ollama_model, "prompt": prompt, "stream": False, "format": "json"},
+            timeout=timeout_sec,
+        )
+        resp.raise_for_status()
+        parsed = json.loads(resp.json().get("response", "{}"))
+        return AgentDecisionDetail(
+            velocity_adjustment=str(parsed.get("velocity_adjustment", "+0")),
+            articulation=str(parsed.get("articulation", "legato")),
+            octave_shift=max(-1, min(1, int(parsed.get("octave_shift", 0)))),
+            ornamentation=str(parsed.get("ornamentation", "none")) if can_ornament else "none",
+            reasoning=str(parsed.get("reasoning", "Ollama LLM interpretation applied.")),
+        )
 
     @staticmethod
     def _constrained_reasoning(
@@ -131,7 +181,9 @@ class LLMInterpreter:
         velocity_obligation: int,
         can_ornament: bool,
         compensating_targets: List[str],
+        rng: Optional[random.Random] = None,
     ) -> AgentDecisionDetail:
+        _rng = rng if rng is not None else random
         piano_vol = acoustic_feedback.get("piano", 68)
         v1_vol = acoustic_feedback.get("violin_1", 76)
 
@@ -142,7 +194,8 @@ class LLMInterpreter:
         reasons: List[str] = []
 
         if compensating_targets:
-            vel_delta += 10
+            # Keep compensation boost single-sourced (compensated notes receive +8 in MusicianAgent; +2 gentle base lift)
+            vel_delta += 2
             articulation = "cantabile_expressive" if agent == "piano" else "legato_vibrato"
             target_names = ", ".join(AGENT_DISPLAY_NAMES.get(t, t) for t in compensating_targets)
 
@@ -190,7 +243,7 @@ class LLMInterpreter:
                 articulation = "dolce_legato"
                 reasons.append("Softening bow pressure for a delicate diminuendo phrase.")
             else:
-                vel_delta += random.choice([-2, 0, 2, 4])
+                vel_delta += _rng.choice([-2, 0, 2, 4])
                 articulation = "legato_vibrato"
                 reasons.append(f"Shaping baroque phrasing smoothly across {harmonic_context}.")
 
@@ -200,7 +253,7 @@ class LLMInterpreter:
                 articulation = "legato_vibrato"
                 reasons.append("Violin1Agent is silent; bringing the canonic counter-melody slightly forward.")
             else:
-                vel_delta += random.choice([-2, 0, 3])
+                vel_delta += _rng.choice([-2, 0, 3])
                 articulation = "legato"
                 reasons.append("Balancing canonic imitation cleanly behind Violin1Agent.")
 
@@ -210,7 +263,7 @@ class LLMInterpreter:
                 articulation = "marcato_bow"
                 reasons.append("Reinforcing the Canon in D ground bass with marcato bow articulation.")
             else:
-                vel_delta += random.choice([-2, 0, 2])
+                vel_delta += _rng.choice([-2, 0, 2])
                 articulation = "sustained_legato"
                 reasons.append("Anchoring the ostinato ground bass with steady tempo pulse.")
 
@@ -224,7 +277,7 @@ class LLMInterpreter:
                 articulation = "rich_arpeggio"
                 reasons.append("Deepening harmonic arpeggios to support the dramatic passage.")
             else:
-                vel_delta += random.choice([-2, 0, 3])
+                vel_delta += _rng.choice([-2, 0, 3])
                 articulation = "baroque_arpeggio"
                 reasons.append(f"Supporting {harmonic_context} with balanced baroque arpeggios.")
 

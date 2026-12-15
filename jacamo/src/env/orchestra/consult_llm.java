@@ -1,6 +1,7 @@
 package orchestra;
 
 import jason.asSemantics.DefaultInternalAction;
+import jason.asSemantics.Intention;
 import jason.asSemantics.TransitionSystem;
 import jason.asSemantics.Unifier;
 import jason.asSyntax.NumberTerm;
@@ -13,18 +14,16 @@ import orchestra.env.BridgeHttp;
 import java.util.Map;
 
 /**
- * Custom Jason Internal Action: orchestra.consult_llm(...)
- * Runs concurrently per agent thread (without blocking CArtAgO artifact monitors!),
- * consulting Python's LLMInterpreter service with DeadlineGuard protection.
- *
- * Usage in AgentSpeak (.asl):
- *   orchestra.consult_llm(
- *     BridgeUrl, AgentId, Role, Measure, Mood, Directive, HarmonicContext,
- *     V1, V2, Piano, Cello, CanOrnament, CompTargetsCsv, DeadlineMs,
- *     VelDelta, Articulation, OctaveShift, Ornamentation, Reasoning, Source, LlmMs
- *   )
+ * Non-blocking Jason Internal Action: orchestra.consult_llm(...)
+ * Suspends the calling agent's intention and dispatches HttpClient.sendAsync() so Jason reasoning
+ * threads and CArtAgO artifact monitors are NEVER blocked while waiting for Ollama/LLM ([JCM-08]).
  */
 public class consult_llm extends DefaultInternalAction {
+
+    @Override
+    public boolean suspendIntention() {
+        return true;
+    }
 
     @Override
     public Object execute(TransitionSystem ts, Unifier un, Term[] args) throws Exception {
@@ -44,50 +43,65 @@ public class consult_llm extends DefaultInternalAction {
         double deadlineMs  = ((NumberTerm) args[13]).solve();
 
         long t0 = System.nanoTime();
-        String velDelta = "+0";
-        String articulation = "legato";
-        int octaveShift = 0;
-        String ornamentation = "none";
-        String reasoning = "Jason BDI fallback interpretation.";
-        String source = "jacamo_deadline_fallback";
+        String json = "{"
+            + "\"agent\":\"" + BridgeHttp.esc(agentId) + "\""
+            + ",\"role\":\"" + BridgeHttp.esc(role) + "\""
+            + ",\"measure\":" + measure
+            + ",\"mood\":\"" + BridgeHttp.esc(mood) + "\""
+            + ",\"directive\":\"" + BridgeHttp.esc(directive) + "\""
+            + ",\"harmonic_context\":\"" + BridgeHttp.esc(harmony) + "\""
+            + ",\"acoustic_feedback\":{\"violin_1\":" + v1 + ",\"violin_2\":" + v2 + ",\"piano\":" + p + ",\"cello\":" + c + "}"
+            + ",\"can_ornament\":" + (canOrn ? "true" : "false")
+            + ",\"comp_targets\":\"" + BridgeHttp.esc(compTargets) + "\""
+            + ",\"deadline_ms\":" + deadlineMs
+            + "}";
+        int timeoutSec = Math.max(2, (int) Math.ceil((deadlineMs + 500.0) / 1000.0));
 
-        try {
-            String json = "{"
-                + "\"agent\":\"" + BridgeHttp.esc(agentId) + "\""
-                + ",\"role\":\"" + BridgeHttp.esc(role) + "\""
-                + ",\"measure\":" + measure
-                + ",\"mood\":\"" + BridgeHttp.esc(mood) + "\""
-                + ",\"directive\":\"" + BridgeHttp.esc(directive) + "\""
-                + ",\"harmonic_context\":\"" + BridgeHttp.esc(harmony) + "\""
-                + ",\"acoustic_feedback\":{\"violin_1\":" + v1 + ",\"violin_2\":" + v2 + ",\"piano\":" + p + ",\"cello\":" + c + "}"
-                + ",\"can_ornament\":" + (canOrn ? "true" : "false")
-                + ",\"comp_targets\":\"" + BridgeHttp.esc(compTargets) + "\""
-                + ",\"deadline_ms\":" + deadlineMs
-                + "}";
-            int timeoutSec = Math.max(2, (int) Math.ceil((deadlineMs + 500.0) / 1000.0));
-            String resp = BridgeHttp.postJson(bridgeUrl + "/api/jacamo/consult_llm", json, timeoutSec);
-            Map<String, String> data = BridgeHttp.parseFlatJson(resp);
+        final Intention intention = ts.getC().getSelectedIntention();
+        final String key = "consult_llm_" + agentId + "_" + measure + "_" + System.nanoTime();
+        ts.getC().addPendingIntention(key, intention);
 
-            velDelta      = data.getOrDefault("velocity_adjustment", "+0");
-            articulation  = data.getOrDefault("articulation", "legato");
-            octaveShift   = BridgeHttp.getInt(data, "octave_shift", 0);
-            ornamentation = data.getOrDefault("ornamentation", "none");
-            reasoning     = data.getOrDefault("reasoning", "Jason BDI + LLM interpretation applied.");
-            source        = data.getOrDefault("source", "jacamo_bdi");
-        } catch (Exception e) {
-            reasoning = "DeadlineGuard (Jason BDI): LLM timeout -> safe base score committed.";
-            source = "deadline_fallback";
-        }
+        BridgeHttp.postJsonAsync(bridgeUrl + "/api/jacamo/consult_llm", json, timeoutSec)
+            .whenComplete((resp, err) -> {
+                String velDelta = "+0";
+                String articulation = "legato";
+                int octaveShift = 0;
+                String ornamentation = "none";
+                String reasoning = "DeadlineGuard (Jason BDI): LLM timeout -> safe base score committed.";
+                String source = "deadline_fallback";
 
-        double llmMs = Math.round(((System.nanoTime() - t0) / 1_000_000.0) * 10.0) / 10.0;
+                if (err == null && resp != null) {
+                    try {
+                        Map<String, String> data = BridgeHttp.parseFlatJson(resp);
+                        velDelta      = data.getOrDefault("velocity_adjustment", "+0");
+                        articulation  = data.getOrDefault("articulation", "legato");
+                        octaveShift   = BridgeHttp.getInt(data, "octave_shift", 0);
+                        ornamentation = data.getOrDefault("ornamentation", "none");
+                        reasoning     = data.getOrDefault("reasoning", "Jason BDI + LLM interpretation applied.");
+                        source        = data.getOrDefault("source", "jacamo_bdi");
+                    } catch (Exception ignored) {
+                        // keep fallback defaults
+                    }
+                }
 
-        return un.unifies(args[14], new StringTermImpl(velDelta))
-            && un.unifies(args[15], new StringTermImpl(articulation))
-            && un.unifies(args[16], new NumberTermImpl(octaveShift))
-            && un.unifies(args[17], new StringTermImpl(ornamentation))
-            && un.unifies(args[18], new StringTermImpl(reasoning))
-            && un.unifies(args[19], new StringTermImpl(source))
-            && un.unifies(args[20], new NumberTermImpl(llmMs));
+                double llmMs = Math.round(((System.nanoTime() - t0) / 1_000_000.0) * 10.0) / 10.0;
+                Intention pending = ts.getC().removePendingIntention(key);
+                if (pending != null) {
+                    Unifier curUn = pending.peek().getUnif();
+                    curUn.unifies(args[14], new StringTermImpl(velDelta));
+                    curUn.unifies(args[15], new StringTermImpl(articulation));
+                    curUn.unifies(args[16], new NumberTermImpl(octaveShift));
+                    curUn.unifies(args[17], new StringTermImpl(ornamentation));
+                    curUn.unifies(args[18], new StringTermImpl(reasoning));
+                    curUn.unifies(args[19], new StringTermImpl(source));
+                    curUn.unifies(args[20], new NumberTermImpl(llmMs));
+                    pending.peek().removeCurrentStep();
+                    ts.getC().resumeIntention(pending, null);
+                    ts.getAgArch().wake();
+                }
+            });
+
+        return true;
     }
 
     private static String strip(Term t) {

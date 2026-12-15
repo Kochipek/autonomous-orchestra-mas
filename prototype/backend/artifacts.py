@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Set
 from .models import ChordSpec, NoteSpec
 from .score_canon_d import (
     get_base_notes,
@@ -57,6 +57,24 @@ class MetronomeArtifact:
         self.cumulative_offset_ms = start_ms + dur_ms
         return m, self.current_bpm, start_ms, dur_ms
 
+    def reallocate_current_measure(self, fixed_start_offset_ms: float) -> tuple[int, float, float, float]:
+        """Re-computes duration and end offset for the already-allocated Measure N+1 during Option B pre-emptive re-buffer."""
+        m = self.current_measure
+        dur_ms = self.measure_duration_ms(self.current_bpm)
+        self.measure_start_offsets[m] = fixed_start_offset_ms
+        self.measure_durations[m] = dur_ms
+        self.cumulative_offset_ms = fixed_start_offset_ms + dur_ms
+        return m, self.current_bpm, fixed_start_offset_ms, dur_ms
+
+    def rollback_to_measure(self, target_measure: int, cumulative_offset_ms: float) -> None:
+        """Rolls back a speculatively buffered future measure (e.g. if Quorum < 2 triggers HOLD before N+1 starts)."""
+        for k in [key for key in self.measure_start_offsets.keys() if key > target_measure]:
+            del self.measure_start_offsets[k]
+        for k in [key for key in self.measure_durations.keys() if key > target_measure]:
+            del self.measure_durations[k]
+        self.current_measure = target_measure
+        self.cumulative_offset_ms = cumulative_offset_ms
+
 
 class SheetMusicArtifact:
     """
@@ -97,6 +115,8 @@ class AcousticSpaceArtifact:
             "piano": 66,
             "cello": 74,
         }
+        # Stigmergic recovery signals: agents that repaired and signaled ready for clean handoff
+        self.ready_agents: Set[str] = set()
 
     def reset(self) -> None:
         self.history.clear()
@@ -108,6 +128,20 @@ class AcousticSpaceArtifact:
             "piano": 66,
             "cello": 74,
         }
+        self.ready_agents.clear()
+
+    def mark_agent_ready(self, agent: str) -> None:
+        """Signals through the shared acoustic environment that a previously silent agent is back online."""
+        self.ready_agents.add(agent)
+
+    def clear_agent_ready(self, agent: str) -> None:
+        self.ready_agents.discard(agent)
+
+    def consume_ready_agents(self) -> Set[str]:
+        """Returns and clears pending recovery handoff signals observed by MaestroAgent."""
+        ready = set(self.ready_agents)
+        self.ready_agents.clear()
+        return ready
 
     def update_agent_level(self, measure: int, agent: str, avg_velocity: int) -> None:
         if measure not in self.history:

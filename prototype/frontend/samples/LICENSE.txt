@@ -1,0 +1,3 @@
+Audio samples in this directory (piano/, violin/, cello/) are sparse multisamples from
+FluidR3_GM SoundFont (via gleitz/midi-js-soundfonts), distributed under the MIT License.
+Used locally for 100% offline acoustic instrument playback in OrchestraAudioEngine ([MUS-08 / 5-B]).

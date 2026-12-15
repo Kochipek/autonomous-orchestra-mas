@@ -1,7 +1,8 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!--
   Moise+ 1.1 Organisational Specification — Autonomous Classical Orchestra
-  Validates strictly against JaCaMo 1.3.1 / Moise+ XSD
+  Strictly aligned 1-to-1 with prototype/backend/moise_org.py ([ORG-01 / 2-A]).
+  Validates against JaCaMo 1.3.1 / Moise+ XSD.
 -->
 <organisational-specification
     id="autonomous_orchestra_os"
@@ -17,6 +18,7 @@
             <role id="conductor">       <extends role="musician" /> </role>
             <role id="concertmaster">   <extends role="musician" /> </role>
             <role id="section_leader">  <extends role="musician" /> </role>
+            <role id="canon_leader">    <extends role="musician" /> </role>
             <role id="instrumentalist"> <extends role="musician" /> </role>
         </role-definitions>
 
@@ -33,7 +35,7 @@
                 <group-specification id="strings_group" min="1" max="1">
                     <roles>
                         <role id="concertmaster"   min="1" max="1" />
-                        <role id="section_leader"  min="1" max="2" />
+                        <role id="canon_leader"    min="1" max="1" />
                         <role id="instrumentalist" min="1" max="4" />
                     </roles>
                 </group-specification>
@@ -52,41 +54,56 @@
         <scheme id="perform_piece">
             <goal id="execute_concert">
                 <plan operator="parallel">
-                    <goal id="sync_tempo"         ds="Synchronize Look-Ahead measure timing via MetronomeArtifact" />
-                    <goal id="play_theme"         ds="Perform lead melody and canonic counterpoint" />
-                    <goal id="provide_bass"       ds="Maintain Canon in D ostinato ground bass and harmonic bed" />
-                    <goal id="dynamic_expression" ds="Follow MaestroAgent dynamic obligations (crescendo/diminuendo)" />
-                    <goal id="cadenza_ornament"   ds="Add HarmonyGuardian-validated ornamentations during Cadenza" />
+                    <goal id="sync_tempo"         ds="Buffer Measure N+1 before Look-Ahead deadline via MetronomeArtifact" />
+                    <goal id="dynamic_expression" ds="Obey MaestroAgent crescendo/diminuendo obligations" />
+                    <goal id="play_theme"         ds="Perform Canon in D lead melody" />
+                    <goal id="play_canon"         ds="Perform 4-measure delayed canonic counterpoint" />
+                    <goal id="provide_harmony"    ds="Maintain baroque arpeggio harmonic bed" />
+                    <goal id="provide_bass"       ds="Maintain Canon in D ostinato ground bass" />
+                    <goal id="cadenza_ornament"   ds="Optional HarmonyGuardian-validated ornamentations during Cadenza" />
                     <goal id="compensate_failure" ds="Autonomously cover silent peer voices detected in AcousticSpaceArtifact" />
                 </plan>
             </goal>
 
-            <mission id="m_conduct" min="1" max="1">
+            <mission id="m_sync" min="5" max="5">
                 <goal id="sync_tempo" />
+            </mission>
+            <mission id="m_dynamics" min="5" max="5">
                 <goal id="dynamic_expression" />
-                <goal id="compensate_failure" />
             </mission>
             <mission id="m_lead_melody" min="1" max="1">
                 <goal id="play_theme" />
+            </mission>
+            <mission id="m_cadenza" min="0" max="1">
                 <goal id="cadenza_ornament" />
             </mission>
-            <mission id="m_harmony_and_backup" min="1" max="3">
-                <goal id="provide_bass" />
-                <goal id="compensate_failure" />
+            <mission id="m_canon_voice" min="1" max="1">
+                <goal id="play_canon" />
+            </mission>
+            <mission id="m_harmony_bed" min="1" max="2">
+                <goal id="provide_harmony" />
             </mission>
             <mission id="m_bass_foundation" min="1" max="2">
                 <goal id="provide_bass" />
             </mission>
+            <mission id="m_crisis" min="1" max="4">
+                <goal id="compensate_failure" />
+            </mission>
         </scheme>
     </functional-specification>
 
-    <!-- 3. NORMATIVE SPECIFICATION -->
+    <!-- 3. NORMATIVE SPECIFICATION (1-to-1 aligned with moise_org.py) -->
     <normative-specification>
-        <norm id="n_conduct"        type="obligation" role="conductor"       mission="m_conduct"            time-constraint="10 seconds" />
-        <norm id="n_lead_melody"    type="obligation" role="concertmaster"   mission="m_lead_melody"        time-constraint="10 seconds" />
-        <norm id="n_harmony_backup" type="obligation" role="section_leader"  mission="m_harmony_and_backup" time-constraint="10 seconds" />
-        <norm id="n_bass_duty"      type="obligation" role="instrumentalist" mission="m_bass_foundation"    time-constraint="10 seconds" />
-        <norm id="n_cadenza_perm"   type="permission" role="concertmaster"   mission="m_lead_melody" />
+        <norm id="n_sync_all"        type="obligation" role="musician"        mission="m_sync"            time-constraint="10 seconds" />
+        <norm id="n_crescendo_obey"  type="obligation" role="musician"        mission="m_dynamics"        time-constraint="10 seconds" />
+        <norm id="n_lead_melody"     type="obligation" role="concertmaster"   mission="m_lead_melody"     time-constraint="10 seconds" />
+        <norm id="n_canon_voice"     type="obligation" role="canon_leader"    mission="m_canon_voice"     time-constraint="10 seconds" />
+        <norm id="n_harmony_bed"     type="obligation" role="section_leader"  mission="m_harmony_bed"     time-constraint="10 seconds" />
+        <norm id="n_bass_duty"       type="obligation" role="instrumentalist" mission="m_bass_foundation" time-constraint="10 seconds" />
+        <norm id="n_crisis_recover"  type="obligation" role="section_leader"  mission="m_crisis"          time-constraint="10 seconds" />
+        <norm id="n_crisis_canon"    type="obligation" role="canon_leader"    mission="m_crisis"          time-constraint="10 seconds" />
+        <norm id="n_crisis_conduct"  type="obligation" role="conductor"       mission="m_crisis"          time-constraint="10 seconds" />
+        <norm id="n_cadenza_perm"    type="permission" role="concertmaster"   mission="m_cadenza" />
     </normative-specification>
 
 </organisational-specification>
