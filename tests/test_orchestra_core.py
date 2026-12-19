@@ -249,7 +249,7 @@ def test_llm_seed_reproducibility_and_no_double_sleep_on_ollama_error():
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         await llm_fail.aclose()
         assert src == "ollama_fallback"
-        assert elapsed_ms < 1500.0  # definitely did NOT sleep 3500ms!
+        assert elapsed_ms < 2500.0  # definitely did NOT sleep 3500ms (Windows TCP RST takes ~1-2s)
 
     asyncio.run(run())
 
@@ -453,5 +453,56 @@ def test_option_b_preemptive_rebuffer_replaces_measure_in_place():
         assert sched.metronome.current_measure == 2
 
     asyncio.run(run())
+
+
+# ---------- MaestroAgent Illness / Hold & Recovery ----------
+
+def test_maestro_illness_pauses_measures_and_resumes_on_recovery():
+    async def run():
+        events = []
+
+        async def capture(msg):
+            events.append(msg)
+
+        sched = LookAheadSyncScheduler(broadcast=capture, allow_jacamo=False)
+        sched.MAESTRO_HALT_STAGGER_SEC = 0.01  # fast deterministic stagger for unit test
+        sched.running = True
+        sched._playing_measure = 4
+        sched._server_t0 = time.monotonic() - 10.0
+
+        # Maestro falls ill -> agents independently perceive & halt -> THEN measures freeze!
+        await sched.inject_maestro_fault(True)
+        assert sched.maestro_faulted is True
+        assert sched.moise.maestro_faulted is True
+        assert sched.paused is True
+
+        types_order = [e.get("type") for e in events]
+        assert "maestro_unwell_started" in types_order
+        halt_events = [e for e in events if e.get("type") == "agent_maestro_halt"]
+        assert {e["agent"] for e in halt_events} == {"violin_1", "violin_2", "piano", "cello"}
+        # Measures must freeze AFTER all 4 musician agents emit agent_maestro_halt
+        last_halt_idx = max(i for i, e in enumerate(events) if e.get("type") == "agent_maestro_halt")
+        hold_idx = next(i for i, e in enumerate(events) if e.get("type") == "maestro_hold" and e.get("active"))
+        assert hold_idx > last_halt_idx
+
+        norms = sched.moise.evaluate_norms(4, False)
+        assert any(n.norm_id == "n_maestro_hold" for n in norms)
+
+        # Generic resume must NOT unpause while Maestro is still unwell
+        await sched.resume()
+        assert sched.paused is True
+
+        # Recover Maestro -> clears agent halts & resumes orchestra automatically
+        await sched.inject_maestro_fault(False)
+        assert sched.maestro_faulted is False
+        assert sched.paused is False
+        assert len(sched._maestro_halted_agents) == 0
+        hold_msgs = [e for e in events if e.get("type") == "maestro_hold"]
+        assert len(hold_msgs) == 2
+        assert hold_msgs[0]["active"] is True and hold_msgs[1]["active"] is False
+        assert any(e.get("type") == "session_resumed" for e in events)
+
+    asyncio.run(run())
+
 
 

@@ -45,6 +45,7 @@ class LookAheadSyncScheduler:
     SAFETY_MARGIN_MS = 240.0
     PRE_ROLL_LEAD_SEC = 0.40
     PREEMPTIVE_REBUFFER_MIN_MS = 750.0
+    MAESTRO_HALT_STAGGER_SEC = 0.14
 
     def __init__(
         self,
@@ -92,6 +93,9 @@ class LookAheadSyncScheduler:
         self.running: bool = False
         self.paused: bool = False
         self.quorum_hold: bool = False
+        self.maestro_faulted: bool = False
+        self._maestro_halted_agents: Set[str] = set()
+        self._maestro_halt_seq: int = 0
         self._pause_started_wall: float = 0.0
         self._resume_event: asyncio.Event = asyncio.Event()
         self._resume_event.set()
@@ -124,6 +128,8 @@ class LookAheadSyncScheduler:
             "running": self.running,
             "paused": self.paused,
             "quorum_hold": self.quorum_hold,
+            "maestro_faulted": self.maestro_faulted,
+            "maestro_halted_agents": sorted(self._maestro_halted_agents),
             "healthy_count": self.healthy_instrument_count(),
             "min_quorum": self.moise.MIN_ENSEMBLE_QUORUM,
             "dynamic_plateau": self.moise.dynamic_plateau,
@@ -164,6 +170,9 @@ class LookAheadSyncScheduler:
             "type": "session_sync",
             "running": self.running,
             "paused": self.paused,
+            "maestro_faulted": self.maestro_faulted,
+            "maestro_halted_agents": sorted(self._maestro_halted_agents),
+            "quorum_hold": self.quorum_hold,
             "engine_mode": self.engine_mode,
             "playing_measure": self._playing_measure,
             "buffered_measure": self.metronome.current_measure,
@@ -174,6 +183,15 @@ class LookAheadSyncScheduler:
         }
 
     async def start(self, bpm: Optional[float] = None) -> None:
+        if self.maestro_faulted:
+            await self.broadcast({
+                "type": "system_event",
+                "level": "danger",
+                "title": "MaestroAgent Unwell",
+                "detail": "MaestroAgent is incapacitated (stomach ache). Recover Maestro before starting the concert.",
+            })
+            return
+
         if self.require_jacamo and not (self.allow_jacamo and self.jacamo_bridge.is_connected):
             await self.broadcast({
                 "type": "system_event",
@@ -196,6 +214,9 @@ class LookAheadSyncScheduler:
         self._playing_measure = 0
         self.paused = False
         self.quorum_hold = False
+        self.maestro_faulted = False
+        self._maestro_halted_agents.clear()
+        self._maestro_halt_seq += 1
         self._pause_started_wall = 0.0
         self._resume_event.set()
         self._fault_changed_event.clear()
@@ -218,7 +239,7 @@ class LookAheadSyncScheduler:
         })
 
     async def resume(self) -> None:
-        if not self.running or not self.paused:
+        if not self.running or not self.paused or self.maestro_faulted:
             return
         paused_sec = max(0.0, time.monotonic() - self._pause_started_wall)
         # Shift server_t0 forward by paused_sec + pre-roll margin so resumed measure aligns cleanly
@@ -238,6 +259,10 @@ class LookAheadSyncScheduler:
         self.running = False
         self.paused = False
         self.quorum_hold = False
+        self.maestro_faulted = False
+        self._maestro_halted_agents.clear()
+        self._maestro_halt_seq += 1
+        self.moise.maestro_faulted = False
         self._resume_event.set()
         self._fault_changed_event.set()
         if self._task and not self._task.done():
@@ -317,7 +342,137 @@ class LookAheadSyncScheduler:
             "message": msg,
         })
 
+    async def inject_maestro_fault(self, enabled: bool) -> None:
+        """
+        Agent-driven MaestroAgent illness / incapacitation (e.g. stomach ache):
+          1) MaestroAgent stops conducting and signals 'maestro_unwell' in AcousticSpaceArtifact.
+          2) Each healthy MusicianAgent independently perceives Maestro halted, stops its own instrument
+             (publishing velocity=0 + BDI thought), and emits agent_maestro_halt.
+          3) ONLY once all instruments have stopped playing do the measures freeze (maestro_hold).
+          4) On recovery, all agents resume cleanly from the frozen measure with re-anchored clocks.
+        """
+        enabled = bool(enabled)
+        self.maestro_faulted = enabled
+        self.moise.maestro_faulted = enabled
+        self._maestro_halt_seq += 1
+        my_seq = self._maestro_halt_seq
+        self._fault_version += 1
+        self._fault_changed_event.set()
+
+        if enabled:
+            self._maestro_halted_agents.clear()
+            start_msg = (
+                "MaestroAgent unwell (stomach ache) — stopped conducting; "
+                "musician agents are perceiving the halt..."
+            )
+            self.acoustic_space.set_directive("maestro_unwell", start_msg)
+            await self.broadcast({
+                "type": "maestro_unwell_started",
+                "maestro_faulted": True,
+                "playing_measure": self._playing_measure,
+                "directive": start_msg,
+                "thought": "Stomach ache! Stopping baton — cannot conduct!",
+            })
+            await self.broadcast({
+                "type": "control_ack",
+                "action": "maestro_fault",
+                "maestro_faulted": True,
+                "message": start_msg,
+            })
+
+            if self.running:
+                # Decentralized agent perception cascade: each musician notices Maestro stopped & halts itself!
+                halt_order = [
+                    ("violin_1", 1.0, "Maestro stopped conducting — halting my Violin 1!"),
+                    ("violin_2", 2.0, "Noticed Maestro halted — stopping my Violin 2!"),
+                    ("piano", 3.0, "Maestro is unwell — stopping Piano accompaniment!"),
+                    ("cello", 4.0, "Maestro stopped — ending Cello phrase and halting!"),
+                ]
+
+                async def _musician_perceive_and_halt(agent_id: str, step_mult: float, thought_txt: str) -> None:
+                    musician = self._musician_map.get(agent_id)
+                    if not musician:
+                        return
+                    if not musician.is_faulted:
+                        await asyncio.sleep(self.MAESTRO_HALT_STAGGER_SEC * step_mult)
+                    if not self.running or not self.maestro_faulted or self._maestro_halt_seq != my_seq:
+                        return
+                    self._maestro_halted_agents.add(agent_id)
+                    if self._playing_measure > 0:
+                        self.acoustic_space.update_agent_level(self._playing_measure, agent_id, 0)
+                    await self.broadcast({
+                        "type": "agent_maestro_halt",
+                        "agent": agent_id,
+                        "role": musician.role,
+                        "already_faulted": musician.is_faulted,
+                        "thought": (
+                            f"{AGENT_DISPLAY_NAMES.get(agent_id, agent_id)} already silent (faulted)."
+                            if musician.is_faulted
+                            else thought_txt
+                        ),
+                        "halted_agents": sorted(self._maestro_halted_agents),
+                        "all_halted": len(self._maestro_halted_agents) >= len(self.musicians),
+                    })
+
+                await asyncio.gather(
+                    *(_musician_perceive_and_halt(aid, mult, txt) for aid, mult, txt in halt_order)
+                )
+
+                # Abort freeze if user already recovered Maestro mid-cascade
+                if not self.running or not self.maestro_faulted or self._maestro_halt_seq != my_seq:
+                    return
+
+                # ONLY now that all musicians have independently halted, freeze measures & clock!
+                if not self.paused:
+                    self.paused = True
+                    self._pause_started_wall = time.monotonic()
+                    self._resume_event.clear()
+
+            hold_msg = (
+                "All musicians perceived MaestroAgent stopped and halted their instruments — "
+                "measures frozen until Conductor recovers."
+                if self.running
+                else "MaestroAgent unwell (stomach ache) — recover Conductor before starting."
+            )
+            self.acoustic_space.set_directive("maestro_hold", hold_msg)
+            await self.broadcast({
+                "type": "maestro_hold",
+                "active": True,
+                "maestro_faulted": True,
+                "all_agents_halted": True,
+                "halted_agents": sorted(self._maestro_halted_agents),
+                "playing_measure": self._playing_measure,
+                "directive": hold_msg,
+                "thought": "Stomach ache! All instruments halted — waiting to recover.",
+            })
+        else:
+            self._maestro_halted_agents.clear()
+            recover_msg = (
+                f"MaestroAgent recovered — musicians resuming from Measure {max(1, self._playing_measure)}."
+                if self.running
+                else "MaestroAgent recovered and ready to conduct."
+            )
+            self.acoustic_space.set_directive("serene", recover_msg)
+            await self.broadcast({
+                "type": "maestro_hold",
+                "active": False,
+                "maestro_faulted": False,
+                "halted_agents": [],
+                "playing_measure": self._playing_measure,
+                "directive": recover_msg,
+                "thought": "Recovered — resuming orchestra!",
+            })
+            await self.broadcast({
+                "type": "control_ack",
+                "action": "maestro_fault",
+                "maestro_faulted": False,
+                "message": recover_msg,
+            })
+            if self.running and self.paused and not self.quorum_hold:
+                await self.resume()
+
     async def heal_all_faults(self) -> None:
+        was_maestro_faulted = self.maestro_faulted
         self.moise.faulted_agents.clear()
         for m in self.musicians:
             m.set_faulted(False)
@@ -330,6 +485,8 @@ class LookAheadSyncScheduler:
             "healthy_count": self.healthy_instrument_count(),
             "message": "All instrument agents repaired — clean stigmergic handoff to full ensemble.",
         })
+        if was_maestro_faulted:
+            await self.inject_maestro_fault(False)
 
     async def set_auto_chaos_m12(self, enabled: bool) -> None:
         self.auto_chaos_m12 = enabled
@@ -1161,6 +1318,11 @@ class LookAheadSyncScheduler:
                         # Option B: Event-Driven Speculative Buffer Invalidation / Pre-emptive Re-Buffer
                         if self._fault_version != handled_fault_ver:
                             handled_fault_ver = self._fault_version
+                            if self.maestro_faulted:
+                                # Maestro unwell: let musicians finish their independent halt cascade before freezing
+                                while self.running and self.maestro_faulted and not self.paused:
+                                    await asyncio.sleep(0.05)
+                                continue
                             if self.healthy_instrument_count() < self.moise.MIN_ENSEMBLE_QUORUM:
                                 # Quorum breached mid-measure -> cancel speculative N+1 so HOLD activates cleanly after Measure N
                                 cancelled_m = next_bundle.measure
@@ -1183,6 +1345,10 @@ class LookAheadSyncScheduler:
 
                         sleep_sec = next_start_wall - time.monotonic()
                         if sleep_sec <= 0:
+                            if self.maestro_faulted and not self.paused:
+                                # Do not advance measure while musicians are completing Maestro-halt cascade
+                                await asyncio.sleep(0.05)
+                                continue
                             break
                         self._fault_changed_event.clear()
                         if self._fault_version != handled_fault_ver:

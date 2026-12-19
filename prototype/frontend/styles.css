@@ -59,9 +59,9 @@ body {
 }
 
 .app-shell {
-  max-width: 1380px;
+  max-width: 1540px;
   margin: 0 auto;
-  padding: 18px 22px;
+  padding: 12px 18px;
   display: flex;
   flex-direction: column;
   gap: 18px;
@@ -341,12 +341,23 @@ input[type="range"] {
 .pill.brass { background: var(--brass-soft); border-color: #e6cfa3; color: #8c6018; }
 .pill.slate { background: var(--slate-soft); border-color: #bdd5ec; color: var(--slate); }
 
-/* ==================== STAGE + MIXER MAIN GRID ==================== */
+/* ==================== STAGE + LIVE SCORE | BDI AGENTS + CONTROLS MAIN GRID ==================== */
 .stage-workspace {
   display: grid;
-  grid-template-columns: 1.48fr 1fr;
-  gap: 18px;
+  grid-template-columns: 1.32fr 1fr;
+  gap: 14px;
   align-items: start;
+}
+
+.stage-column {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  min-width: 0;
+}
+
+.score-panel {
+  padding: 13px 16px;
 }
 
 @media (max-width: 1080px) {
@@ -420,21 +431,22 @@ input[type="range"] {
 .desk-stack {
   display: flex;
   flex-direction: column;
-  gap: 16px;
+  gap: 14px;
+  min-width: 0;
 }
 
 .instrument-list {
   display: flex;
   flex-direction: column;
-  gap: 9px;
+  gap: 7px;
 }
 
 .inst-strip {
   display: grid;
-  grid-template-columns: 10px 1fr auto;
+  grid-template-columns: 8px 1fr auto;
   align-items: center;
-  gap: 11px;
-  padding: 10px 12px;
+  gap: 10px;
+  padding: 7px 10px;
   border-radius: 10px;
   border: 1px solid var(--border);
   background: var(--surface-soft);
@@ -622,6 +634,10 @@ input[type="range"] {
   color: var(--ink-soft);
   margin-top: 10px;
   cursor: pointer;
+}
+
+.sync-section-single {
+  display: block;
 }
 
 /* ==================== LIVE SYNC & PIANO ROLL ==================== */
@@ -819,7 +835,7 @@ input[type="range"] {
 #pianoRollCanvas {
   display: block;
   width: 100%;
-  height: 252px;
+  height: 204px;
 }
 
 /* ==================== TABBED INSPECTOR ==================== */
@@ -954,4 +970,115 @@ input[type="range"] {
   font-size: 0.8rem;
   color: var(--muted);
   padding: 10px 0;
+}
+
+/* ==================== LIVE BDI THOUGHT BUBBLES ON STAGE ==================== */
+.stage-thoughts-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  overflow: hidden;
+  transition: opacity 0.2s ease;
+}
+
+.stage-thoughts-layer.hidden {
+  opacity: 0;
+}
+
+.thought-bubble {
+  position: absolute;
+  max-width: 26%;
+  min-width: 112px;
+  background: rgba(255, 253, 248, 0.94);
+  border: 1.5px solid #d5cab6;
+  border-radius: 14px;
+  padding: 4px 8px;
+  font-size: 0.66rem;
+  line-height: 1.26;
+  color: var(--ink);
+  box-shadow: 0 3px 10px rgba(30, 24, 16, 0.12);
+  opacity: 0;
+  transform: translate(-50%, 4px) scale(0.96);
+  transition: opacity 0.24s ease, transform 0.24s ease, border-color 0.2s ease, background 0.2s ease;
+  pointer-events: auto;
+  cursor: default;
+}
+
+.thought-bubble.visible {
+  opacity: 1;
+  transform: translate(-50%, 0) scale(1);
+}
+
+.thought-bubble::before,
+.thought-bubble::after {
+  content: "";
+  position: absolute;
+  border-radius: 50%;
+  background: inherit;
+  border: 1.2px solid inherit;
+  border-color: inherit;
+  pointer-events: none;
+}
+
+.thought-bubble::before {
+  width: 7px;
+  height: 7px;
+  bottom: -6px;
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.thought-bubble::after {
+  width: 4px;
+  height: 4px;
+  bottom: -11px;
+  left: 50%;
+  transform: translateX(-20%);
+}
+
+.thought-bubble.crisis {
+  background: rgba(235, 244, 252, 0.96);
+  border-color: var(--slate);
+  color: #1a3a5c;
+  font-weight: 600;
+}
+
+.thought-bubble.fault {
+  background: rgba(253, 239, 241, 0.96);
+  border-color: var(--burgundy);
+  color: var(--burgundy);
+  font-weight: 600;
+}
+
+/* Careful non-overlapping anchor positions matching 760x374 SVG coordinates */
+.thought-piano    { left: 22%; top: 8%; }
+.thought-cello    { left: 78%; top: 8%; }
+.thought-maestro  { left: 50%; top: 26%; max-width: 30%; }
+.thought-violin_1 { left: 17%; top: 53%; max-width: 24%; }
+.thought-violin_2 { left: 83%; top: 53%; max-width: 24%; }
+
+/* ==================== STRICT READ-ONLY SPECTATOR MODE ==================== */
+body.spectator-mode .stage-inst-group {
+  cursor: default !important;
+}
+
+body.spectator-mode .stage-inst-group:hover .inst-hover-ring {
+  opacity: 0 !important;
+}
+
+button:disabled,
+input:disabled,
+select:disabled {
+  opacity: 0.48;
+  cursor: not-allowed !important;
+}
+
+.inst-strip.maestro-strip {
+  border-left: 3px solid var(--burgundy);
+  background: #fdfaf5;
+}
+
+.inst-strip.maestro-strip.faulted {
+  background: var(--burgundy-soft);
+  border-color: #e4bcc2;
 }

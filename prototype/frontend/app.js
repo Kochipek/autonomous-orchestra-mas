@@ -90,6 +90,9 @@ const state = {
   running: false,
   paused: false,
   quorumHold: false,
+  maestroFaulted: false,
+  maestroHaltedAgents: new Set(),
+  showThoughts: true,
   sessionId: getOrCreateTabSessionId(),
   clientRole: "controller",
   pendingSync: null,
@@ -149,6 +152,8 @@ const el = {
 
   stageCompArcs: document.getElementById("stageCompArcs"),
   stageNotesLayer: document.getElementById("stageNotesLayer"),
+  stageThoughtsLayer: document.getElementById("stageThoughtsLayer"),
+  chkShowThoughts: document.getElementById("chkShowThoughts"),
   maestroBatonStick: document.getElementById("maestroBatonStick"),
   maestroBatonTip: document.getElementById("maestroBatonTip"),
   pianoKeyGlow: document.getElementById("pianoKeyGlow"),
@@ -197,34 +202,56 @@ function showToast(msg, isDanger = false) {
 
 /* ==================== INITIAL DOM SETUP ==================== */
 function initViews() {
-  el.instrumentList.innerHTML = INSTRUMENTS.map((id) => {
-    const m = AGENT_META[id];
-    return `
-      <div class="inst-strip" id="instStrip-${id}">
-        <div class="inst-swatch" style="background:${m.color}"></div>
+  const maestroStripHtml = `
+      <div class="inst-strip maestro-strip" id="instStrip-maestro">
+        <div class="inst-swatch" style="background:var(--burgundy)"></div>
         <div>
           <div class="inst-info-top">
-            <span class="inst-name">${m.label}</span>
-            <span class="inst-role">${m.role} · ${m.duty} · ${m.channel}</span>
-            <span class="pill" id="instStatus-${id}">Idle</span>
+            <span class="inst-name">MaestroAgent</span>
+            <span class="inst-role">Conductor · OrchestraGroup · Moise+ Lead</span>
+            <span class="pill" id="instStatus-maestro">Idle</span>
           </div>
-          <div class="inst-meter-row" title="Velocity published to AcousticSpaceArtifact">
-            <div class="vu-track">
-              <div class="vu-fill" id="vuFill-${id}" style="background:${m.color};"></div>
-            </div>
-            <span class="vu-num mono" id="vuVal-${id}">vel 0</span>
+          <div style="font-size:0.73rem; color:var(--muted); margin-top:3px;" id="maestroSubNote">
+            Conducts tempo, norms &amp; crisis delegation (click to simulate illness)
           </div>
         </div>
         <div class="inst-actions">
-          <button class="btn-icon" data-mute-agent="${id}" title="Mute / Unmute audio">Mute</button>
-          <button class="btn-fault" id="btnFault-${id}" data-fault-agent="${id}">${m.faultVerb}</button>
+          <button class="btn-fault" id="btnFault-maestro" data-fault-agent="maestro">Maestro Unwell</button>
         </div>
       </div>
-    `;
-  }).join("");
+  `;
+
+  el.instrumentList.innerHTML =
+    maestroStripHtml +
+    INSTRUMENTS.map((id) => {
+      const m = AGENT_META[id];
+      return `
+        <div class="inst-strip" id="instStrip-${id}">
+          <div class="inst-swatch" style="background:${m.color}"></div>
+          <div>
+            <div class="inst-info-top">
+              <span class="inst-name">${m.label}</span>
+              <span class="inst-role">${m.role} · ${m.duty} · ${m.channel}</span>
+              <span class="pill" id="instStatus-${id}">Idle</span>
+            </div>
+            <div class="inst-meter-row" title="Velocity published to AcousticSpaceArtifact">
+              <div class="vu-track">
+                <div class="vu-fill" id="vuFill-${id}" style="background:${m.color};"></div>
+              </div>
+              <span class="vu-num mono" id="vuVal-${id}">vel 0</span>
+            </div>
+          </div>
+          <div class="inst-actions">
+            <button class="btn-icon" data-mute-agent="${id}" title="Mute / Unmute audio">Mute</button>
+            <button class="btn-fault" id="btnFault-${id}" data-fault-agent="${id}">${m.faultVerb}</button>
+          </div>
+        </div>
+      `;
+    }).join("");
 
   el.instrumentList.querySelectorAll("[data-mute-agent]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (state.clientRole === "spectator") return;
       const agent = btn.getAttribute("data-mute-agent");
       const muted = audio.toggleMuteAgent(agent);
       btn.classList.toggle("muted", muted);
@@ -234,17 +261,36 @@ function initViews() {
 
   el.instrumentList.querySelectorAll("[data-fault-agent]").forEach((btn) => {
     btn.addEventListener("click", () => {
+      if (state.clientRole === "spectator") return;
       const agent = btn.getAttribute("data-fault-agent");
-      toggleAgentFault(agent);
+      if (agent === "maestro") {
+        toggleMaestroFault();
+      } else {
+        toggleAgentFault(agent);
+      }
     });
   });
 
   document.querySelectorAll("[data-stage-agent]").forEach((group) => {
     group.addEventListener("click", () => {
+      if (state.clientRole === "spectator") return;
       const agent = group.getAttribute("data-stage-agent");
-      toggleAgentFault(agent);
+      if (agent === "maestro") {
+        toggleMaestroFault();
+      } else {
+        toggleAgentFault(agent);
+      }
     });
   });
+
+  if (el.chkShowThoughts) {
+    el.chkShowThoughts.addEventListener("change", () => {
+      state.showThoughts = Boolean(el.chkShowThoughts.checked);
+      if (el.stageThoughtsLayer) {
+        el.stageThoughtsLayer.classList.toggle("hidden", !state.showThoughts);
+      }
+    });
+  }
 
   el.waterfallList.innerHTML = AGENT_ORDER.map((id) => {
     const m = AGENT_META[id];
@@ -274,8 +320,14 @@ function initViews() {
 }
 
 function toggleAgentFault(agent) {
+  if (state.clientRole === "spectator") return;
   const currentlyQueued = state.queuedFaultedAgents.has(agent);
   sendWs({ action: "agent_fault", agent, enabled: !currentlyQueued });
+}
+
+function toggleMaestroFault() {
+  if (state.clientRole === "spectator") return;
+  sendWs({ action: "maestro_fault", enabled: !state.maestroFaulted });
 }
 
 /* ==================== WEBSOCKET CLIENT ==================== */
@@ -304,19 +356,31 @@ function connectWs() {
   };
 }
 
-function updateClientRoleBadge(role, sessionId) {
-  state.clientRole = role || "controller";
-  if (sessionId) state.sessionId = sessionId;
-  if (!el.clientRolePill) return;
-  el.clientRolePill.style.display = "inline-flex";
+function applySpectatorLocks() {
   const isSpectator = state.clientRole === "spectator";
-  el.clientRolePill.textContent = isSpectator ? "Spectator (Read-Only)" : "Controller";
-  el.clientRolePill.className = isSpectator ? "pill brass" : "pill slate";
+  document.body.classList.toggle("spectator-mode", isSpectator);
   if (el.btnStartStop) el.btnStartStop.disabled = isSpectator;
   if (el.bpmSlider) el.bpmSlider.disabled = isSpectator;
   if (el.latencySlider) el.latencySlider.disabled = isSpectator;
   if (el.chkUseOllama) el.chkUseOllama.disabled = isSpectator;
   if (el.ollamaModelSelect) el.ollamaModelSelect.disabled = isSpectator;
+  if (el.chkAutoChaos12) el.chkAutoChaos12.disabled = isSpectator;
+  if (el.btnHealAll) el.btnHealAll.disabled = isSpectator;
+  document.querySelectorAll("[data-mute-agent], [data-fault-agent], [data-directive]").forEach((btn) => {
+    btn.disabled = isSpectator;
+  });
+}
+
+function updateClientRoleBadge(role, sessionId) {
+  state.clientRole = role || "controller";
+  if (sessionId) state.sessionId = sessionId;
+  if (el.clientRolePill) {
+    el.clientRolePill.style.display = "inline-flex";
+    const isSpectator = state.clientRole === "spectator";
+    el.clientRolePill.textContent = isSpectator ? "Spectator (Read-Only)" : "Controller";
+    el.clientRolePill.className = isSpectator ? "pill brass" : "pill slate";
+  }
+  applySpectatorLocks();
 }
 
 function updateOllamaBadge(useOllama, model, ollamaOk, ollamaError) {
@@ -364,10 +428,14 @@ function hideSyncActionBanner() {
 function applyMidStreamSync(msg) {
   state.running = true;
   state.paused = Boolean(msg.paused);
+  state.maestroFaulted = Boolean(msg.maestro_faulted);
+  state.maestroHaltedAgents = new Set(msg.maestro_halted_agents || []);
+  state.quorumHold = Boolean(msg.quorum_hold);
   state.playingMeasure = msg.playing_measure || 1;
   state.bufferedMeasure = msg.buffered_measure || state.playingMeasure;
   if (msg.engine_mode) updateEngineBadge(msg.engine_mode, msg.engine_mode === "jacamo_jvm");
   if (msg.client_role) updateClientRoleBadge(msg.client_role, msg.session_id);
+  syncMaestroVisuals();
 
   if (Array.isArray(msg.bundles)) {
     for (const b of msg.bundles) {
@@ -375,13 +443,26 @@ function applyMidStreamSync(msg) {
     }
   }
 
+  if (state.maestroFaulted) {
+    audio.pauseSession();
+    showSyncActionBanner(
+      "recover_maestro",
+      "MaestroAgent is unwell (stomach ache) — measures frozen until Conductor recovers.",
+      state.clientRole === "controller" ? "Recover Maestro & Resume" : "Waiting for Controller"
+    );
+    if (el.btnSyncAction) el.btnSyncAction.disabled = state.clientRole !== "controller";
+    setAgentThought("maestro", "Stomach ache! Pausing orchestra & freezing measures until I recover.", "fault");
+    return;
+  }
+
   if (state.paused) {
     audio.pauseSession();
     showSyncActionBanner(
       "resume",
       "Session is paused (sleep / AudioContext suspended). Click Resume to re-synchronize and continue.",
-      "Resume (Resync)"
+      state.clientRole === "controller" ? "Resume (Resync)" : "Paused by Controller"
     );
+    if (el.btnSyncAction) el.btnSyncAction.disabled = state.clientRole !== "controller";
     return;
   }
 
@@ -454,6 +535,9 @@ function handleServerMessage(msg) {
     case "state_snapshot":
       state.running = msg.running;
       state.paused = Boolean(msg.paused);
+      state.quorumHold = Boolean(msg.quorum_hold);
+      state.maestroFaulted = Boolean(msg.maestro_faulted);
+      state.maestroHaltedAgents = new Set(msg.maestro_halted_agents || []);
       state.bpm = msg.bpm;
       state.baseBpm = msg.base_bpm || msg.bpm;
       state.queuedFaultedAgents = new Set(msg.faulted_agents || []);
@@ -470,6 +554,7 @@ function handleServerMessage(msg) {
       el.chkAutoChaos12.checked = Boolean(msg.auto_chaos_m12);
       updatePlayButton();
       syncFaultVisuals();
+      syncMaestroVisuals();
       break;
 
     case "session_sync":
@@ -489,6 +574,97 @@ function handleServerMessage(msg) {
       if (el.btnSyncAction) el.btnSyncAction.disabled = state.clientRole !== "controller";
       break;
 
+    case "maestro_unwell_started":
+      // Phase 1 of decentralized Maestro halt: Maestro stops baton, instruments STILL playing until each notices!
+      state.maestroFaulted = true;
+      state.maestroHaltedAgents.clear();
+      syncMaestroVisuals();
+      el.stageStatusPill.textContent = "Maestro Unwell (Agents Halting...)";
+      el.stageStatusPill.className = "pill red";
+      el.maestroDirectiveText.textContent =
+        msg.directive || "MaestroAgent unwell — musicians noticing and halting...";
+      el.maestroMoodPill.textContent = "maestro_unwell";
+      el.maestroMoodPill.className = "pill red";
+      el.maestroBanner.classList.add("crisis");
+      setAgentThought(
+        "maestro",
+        msg.thought || "Stomach ache! Stopping baton — cannot conduct!",
+        "fault",
+        msg.directive
+      );
+      showToast(msg.directive || "MaestroAgent unwell — musicians noticing!", true);
+      break;
+
+    case "agent_maestro_halt": {
+      // Phase 2: Each musician independently perceives Maestro stopped & halts its own instrument!
+      const aid = msg.agent;
+      state.maestroHaltedAgents.add(aid);
+      audio.setMaestroHalted(aid, true);
+      const fill = document.getElementById(`vuFill-${aid}`);
+      const val = document.getElementById(`vuVal-${aid}`);
+      const statusPill = document.getElementById(`instStatus-${aid}`);
+      const badge = document.getElementById(`stageBadge-${aid}`);
+      if (fill) fill.style.width = "0%";
+      if (val) val.textContent = "vel 0";
+      if (statusPill && !state.faultedAgents.has(aid)) {
+        statusPill.textContent = "Halted (No Maestro)";
+        statusPill.className = "pill brass";
+      }
+      if (badge && !state.faultedAgents.has(aid)) {
+        badge.textContent = "Halted · Maestro Stopped";
+        badge.setAttribute("fill", "#8c6018");
+      }
+      if (!msg.already_faulted) {
+        setAgentThought(aid, msg.thought || "Maestro stopped — halting my instrument!", "crisis", msg.thought);
+      }
+      break;
+    }
+
+    case "maestro_hold":
+      // Phase 3: ALL instruments have independently stopped -> NOW measures freeze until Maestro recovers!
+      state.maestroFaulted = Boolean(msg.active);
+      if (Array.isArray(msg.halted_agents)) {
+        state.maestroHaltedAgents = new Set(msg.halted_agents);
+      }
+      syncMaestroVisuals();
+      if (state.maestroFaulted) {
+        if (state.running) {
+          state.paused = true;
+          audio.pauseSession();
+        }
+        el.stageStatusPill.textContent = "Maestro Unwell (Measures Frozen)";
+        el.stageStatusPill.className = "pill red";
+        el.maestroDirectiveText.textContent =
+          msg.directive || "All musicians halted — measures frozen until Maestro recovers.";
+        el.maestroMoodPill.textContent = "maestro_hold";
+        el.maestroMoodPill.className = "pill red";
+        el.maestroBanner.classList.add("crisis");
+        setAgentThought(
+          "maestro",
+          msg.thought || "Stomach ache! All instruments halted — waiting to recover.",
+          "fault",
+          msg.directive
+        );
+        showSyncActionBanner(
+          "recover_maestro",
+          msg.directive || "All musicians halted after MaestroAgent fell unwell — click Recover Maestro to resume.",
+          state.clientRole === "controller" ? "Recover Maestro & Resume" : "Waiting for Controller"
+        );
+        if (el.btnSyncAction) el.btnSyncAction.disabled = state.clientRole !== "controller";
+      } else {
+        state.maestroHaltedAgents.clear();
+        audio.clearMaestroHalts();
+        el.maestroBanner.classList.remove("crisis");
+        if (!state.quorumHold) {
+          hideSyncActionBanner();
+          if (el.btnSyncAction) el.btnSyncAction.disabled = false;
+        }
+        clearThoughtBubbles();
+        syncFaultVisuals();
+        showToast(msg.directive || "MaestroAgent recovered — orchestra resuming.");
+      }
+      break;
+
     case "quorum_hold":
       state.quorumHold = Boolean(msg.active);
       if (state.quorumHold) {
@@ -499,6 +675,12 @@ function handleServerMessage(msg) {
         el.maestroMoodPill.textContent = "quorum_hold";
         el.maestroMoodPill.className = "pill red";
         el.maestroBanner.classList.add("crisis");
+        setAgentThought(
+          "maestro",
+          "Quorum < 2 healthy! Holding orchestra until musicians recover.",
+          "fault",
+          msg.directive
+        );
         showSyncActionBanner(
           "repair_quorum",
           msg.directive || "MaestroAgent HOLD: Repair instruments until at least 2 musicians are healthy to resume.",
@@ -516,6 +698,10 @@ function handleServerMessage(msg) {
     case "session_resumed":
       state.paused = false;
       state.quorumHold = false;
+      state.maestroFaulted = false;
+      state.maestroHaltedAgents.clear();
+      audio.clearMaestroHalts();
+      syncMaestroVisuals();
       if (el.btnSyncAction) el.btnSyncAction.disabled = false;
       applyMidStreamSync({ ...msg, paused: false, running: true });
       showToast("Session resumed and audio clocks re-synchronized.");
@@ -524,8 +710,12 @@ function handleServerMessage(msg) {
     case "session_started":
       state.running = true;
       state.paused = false;
+      state.maestroFaulted = false;
+      state.maestroHaltedAgents.clear();
+      state.quorumHold = false;
       state.pendingSync = null;
       hideSyncActionBanner();
+      clearThoughtBubbles();
       state.bundles.clear();
       state.harmonyHistory = [];
       state.queuedFaultedAgents.clear();
@@ -542,6 +732,7 @@ function handleServerMessage(msg) {
       audio.startSession(msg.pre_roll_ms || 400);
       updatePlayButton();
       syncFaultVisuals();
+      syncMaestroVisuals();
       el.stageStatusPill.textContent = "Live Performance";
       el.stageStatusPill.className = "pill green";
       showToast(
@@ -552,15 +743,20 @@ function handleServerMessage(msg) {
     case "session_stopped":
       state.running = false;
       state.paused = false;
+      state.maestroFaulted = false;
+      state.maestroHaltedAgents.clear();
+      state.quorumHold = false;
       state.pendingSync = null;
       state.pendingDirective = null;
       state.queuedCadenza = null;
       state.liveCadenza = false;
       hideSyncActionBanner();
+      clearThoughtBubbles();
       audio.stopSession();
       updatePlayButton();
       syncDirectiveButtons("normal");
       syncCadenzaButton();
+      syncMaestroVisuals();
       el.stageStatusPill.textContent = "Stopped";
       el.stageStatusPill.className = "pill";
       el.syncPillText.textContent = "Server connected";
@@ -667,12 +863,17 @@ function handleServerMessage(msg) {
               statusPill.textContent = "Faulted (vel=0)";
               statusPill.className = "pill red";
             }
+            setAgentThought(id, `${AGENT_META[id]?.faultVerb || "Fault"}! Silent (vel=0) until repaired.`, "fault");
           } else if (!state.running) {
             audio.setFaultMuted(id, false);
             state.faultedAgents.delete(id);
           }
         }
         syncFaultVisuals();
+      }
+      if (typeof msg.maestro_faulted === "boolean") {
+        state.maestroFaulted = msg.maestro_faulted;
+        syncMaestroVisuals();
       }
       if (typeof msg.use_ollama === "boolean") {
         updateOllamaBadge(msg.use_ollama, msg.ollama_model, null, null);
@@ -837,6 +1038,8 @@ function renderPlayingMeta(bundle) {
   state.compensationMap = bundle.compensation_map || {};
   audio.syncFaultMutes(Array.from(combinedFaulted));
   syncFaultVisuals();
+  syncMaestroVisuals();
+  renderThoughtBubbles(bundle);
 
   el.kpiPlayingMeasure.textContent = `M${bundle.measure}`;
   el.kpiCycleText.textContent = `(${bundle.cycle_measure}/16)`;
@@ -955,9 +1158,141 @@ function syncCadenzaButton() {
   }
 }
 
-/* ==================== STAGE FAULTS & COMPENSATION ARCS ==================== */
+/* ==================== STAGE FAULTS, MAESTRO ILLNESS & THOUGHT BUBBLES ==================== */
+function formatAgentThought(rawReasoning) {
+  if (!rawReasoning) return "";
+  let txt = String(rawReasoning).trim();
+  // Strip bracketed technical prefixes like "[Jason BDI MaestroAgent] "
+  txt = txt.replace(/^\[[^\]]+\]\s*/g, "").trim();
+  // If Jason BDI prepended "PlanThought | LLMReason", prioritize the agent's own concise BDI plan thought
+  if (txt.includes(" | ")) {
+    txt = txt.split(" | ")[0].trim();
+  }
+  // Keep concise inside stage bubble (full verbatim text stays in hover tooltip)
+  if (txt.length > 74) {
+    txt = txt.slice(0, 71).trimEnd() + "…";
+  }
+  return txt;
+}
+
+function setAgentThought(agentId, text, variant = "normal", fullTitle = null) {
+  const bubble = document.getElementById(`thought-${agentId}`);
+  if (!bubble) return;
+  const clean = (text || "").trim();
+  if (!clean) {
+    bubble.classList.remove("visible", "crisis", "fault");
+    bubble.textContent = "";
+    bubble.title = "";
+    return;
+  }
+  bubble.textContent = `“${clean}”`;
+  bubble.title = fullTitle || clean;
+  bubble.classList.remove("crisis", "fault");
+  if (variant === "crisis") bubble.classList.add("crisis");
+  if (variant === "fault") bubble.classList.add("fault");
+  bubble.classList.add("visible");
+}
+
+function clearThoughtBubbles() {
+  for (const id of AGENT_ORDER) {
+    setAgentThought(id, "");
+  }
+}
+
+function renderThoughtBubbles(bundle) {
+  // Show thought bubbles ONLY during meaningful agent-coordination events (faults, compensation, Maestro crisis/illness, Quorum HOLD)
+  // so the stage clearly conveys inter-agent awareness & communication without cluttering calm playback!
+  if (!bundle || !Array.isArray(bundle.decisions)) return;
+  if (state.maestroFaulted) return; // Preserve live Maestro-unwell + musician halt cascade bubbles
+
+  const compHelpers = new Set(Object.values(bundle.compensation_map || {}));
+  const hasAnyCrisis = Boolean(bundle.crisis_active) || state.faultedAgents.size > 0 || state.quorumHold;
+
+  if (!hasAnyCrisis) {
+    clearThoughtBubbles();
+    return;
+  }
+
+  for (const d of bundle.decisions) {
+    const id = d.agent;
+    const raw = d.decision?.reasoning || "";
+
+    if (id === "maestro") {
+      if (bundle.crisis_active || state.quorumHold) {
+        setAgentThought(
+          "maestro",
+          formatAgentThought(raw || bundle.conductor_directive),
+          state.quorumHold ? "fault" : "crisis",
+          `[MaestroAgent · M${bundle.measure}] ${raw || bundle.conductor_directive}`
+        );
+      } else {
+        setAgentThought("maestro", "");
+      }
+      continue;
+    }
+
+    const isFaulted = state.faultedAgents.has(id);
+    const isComp = !isFaulted && compHelpers.has(id);
+
+    if (isFaulted) {
+      setAgentThought(
+        id,
+        formatAgentThought(raw || `${AGENT_META[id]?.faultVerb || "Fault"}! Silent (vel=0) until repaired.`),
+        "fault",
+        `[${AGENT_META[id]?.label || id} · M${bundle.measure}] ${raw}`
+      );
+    } else if (isComp) {
+      setAgentThought(
+        id,
+        formatAgentThought(raw),
+        "crisis",
+        `[${AGENT_META[id]?.label || id} · M${bundle.measure}] ${raw}`
+      );
+    } else {
+      // Healthy non-compensating peer stays quiet (no visual noise)
+      setAgentThought(id, "");
+    }
+  }
+}
+
+function syncMaestroVisuals() {
+  const isUnwell = state.maestroFaulted;
+  const faultMark = document.getElementById("fault-maestro");
+  const badge = document.getElementById("stageBadge-maestro");
+  const stageGroup = document.getElementById("stage-maestro");
+  const strip = document.getElementById("instStrip-maestro");
+  const statusPill = document.getElementById("instStatus-maestro");
+  const btn = document.getElementById("btnFault-maestro");
+
+  if (stageGroup) stageGroup.classList.toggle("is-faulted", isUnwell);
+  if (faultMark) faultMark.style.display = isUnwell ? "block" : "none";
+  if (badge) {
+    badge.textContent = isUnwell ? "Unwell · Orchestra HOLD" : "Conductor · Moise+ Lead";
+    badge.setAttribute("fill", isUnwell ? "#8b2635" : "#6f4325");
+  }
+  if (strip) strip.classList.toggle("faulted", isUnwell);
+  if (statusPill) {
+    if (isUnwell) {
+      statusPill.textContent = "Unwell (HOLD)";
+      statusPill.className = "pill red";
+    } else if (state.running) {
+      statusPill.textContent = "Conducting";
+      statusPill.className = "pill green";
+    } else {
+      statusPill.textContent = "Idle";
+      statusPill.className = "pill";
+    }
+  }
+  if (btn) {
+    btn.classList.toggle("is-faulted", isUnwell);
+    btn.textContent = isUnwell ? "Recover Maestro" : "Maestro Unwell";
+  }
+  syncFaultButtons();
+}
+
 function syncFaultButtons() {
-  const anyQueuedOrLive = state.queuedFaultedAgents.size > 0 || state.faultedAgents.size > 0;
+  const anyQueuedOrLive =
+    state.queuedFaultedAgents.size > 0 || state.faultedAgents.size > 0 || state.maestroFaulted;
   el.btnHealAll.style.display = anyQueuedOrLive ? "inline-flex" : "none";
 
   for (const id of INSTRUMENTS) {
@@ -1212,31 +1547,43 @@ function animateConcertStage(elapsedMs, playingBundle) {
     return;
   }
 
-  // MaestroAgent 4/4 conducting baton pattern
-  const localMs = Math.max(0, elapsedMs - playingBundle.measure_start_offset_ms);
-  const beatFloat = ((localMs / playingBundle.measure_duration_ms) * 4) % 4;
-  const pts = [
-    [0, -40],
-    [0, 14],
-    [-30, -8],
-    [32, -10],
-    [0, -40],
-  ];
-  const idx = Math.floor(beatFloat);
-  const frac = beatFloat - idx;
-  const ease = 0.5 - 0.5 * Math.cos(frac * Math.PI);
-  const bx = pts[idx][0] + (pts[idx + 1][0] - pts[idx][0]) * ease;
-  const by = pts[idx][1] + (pts[idx + 1][1] - pts[idx][1]) * ease;
+  // MaestroAgent 4/4 conducting baton pattern (freezes immediately when Maestro is unwell, while instruments halt one by one!)
+  if (state.maestroFaulted) {
+    el.maestroBatonStick.setAttribute("x2", "18");
+    el.maestroBatonStick.setAttribute("y2", "-6");
+    el.maestroBatonTip.setAttribute("cx", "18");
+    el.maestroBatonTip.setAttribute("cy", "-6");
+  } else {
+    const localMs = Math.max(0, elapsedMs - playingBundle.measure_start_offset_ms);
+    const beatFloat = ((localMs / playingBundle.measure_duration_ms) * 4) % 4;
+    const pts = [
+      [0, -40],
+      [0, 14],
+      [-30, -8],
+      [32, -10],
+      [0, -40],
+    ];
+    const idx = Math.floor(beatFloat);
+    const frac = beatFloat - idx;
+    const ease = 0.5 - 0.5 * Math.cos(frac * Math.PI);
+    const bx = pts[idx][0] + (pts[idx + 1][0] - pts[idx][0]) * ease;
+    const by = pts[idx][1] + (pts[idx + 1][1] - pts[idx][1]) * ease;
 
-  el.maestroBatonStick.setAttribute("x2", bx.toFixed(1));
-  el.maestroBatonStick.setAttribute("y2", by.toFixed(1));
-  el.maestroBatonTip.setAttribute("cx", bx.toFixed(1));
-  el.maestroBatonTip.setAttribute("cy", by.toFixed(1));
+    el.maestroBatonStick.setAttribute("x2", bx.toFixed(1));
+    el.maestroBatonStick.setAttribute("y2", by.toFixed(1));
+    el.maestroBatonTip.setAttribute("cx", bx.toFixed(1));
+    el.maestroBatonTip.setAttribute("cy", by.toFixed(1));
+  }
 
   // Detect live sounding agents at exact AudioContext time
   const activeVel = { violin_1: 0, violin_2: 0, piano: 0, cello: 0 };
   for (const ev of playingBundle.events) {
-    if (elapsedMs >= ev.timestamp_ms && elapsedMs <= ev.end_timestamp_ms && !audio.mutedAgents.has(ev.agent)) {
+    if (
+      elapsedMs >= ev.timestamp_ms &&
+      elapsedMs <= ev.end_timestamp_ms &&
+      !audio.mutedAgents.has(ev.agent) &&
+      !state.maestroHaltedAgents.has(ev.agent)
+    ) {
       activeVel[ev.agent] = Math.max(activeVel[ev.agent], ev.velocity);
     }
   }
@@ -1250,27 +1597,27 @@ function animateConcertStage(elapsedMs, playingBundle) {
 
   for (const id of INSTRUMENTS) {
     const vel = activeVel[id];
-    const isFaulted = state.faultedAgents.has(id);
+    const isSilent = state.faultedAgents.has(id) || state.maestroHaltedAgents.has(id);
     const glow = document.getElementById(`glow-${id}`);
     if (glow) {
-      const targetOpacity = isFaulted ? 0.04 : vel > 0 ? 0.34 + (vel / 127) * 0.56 : 0.16;
+      const targetOpacity = isSilent ? 0.04 : vel > 0 ? 0.34 + (vel / 127) * 0.56 : 0.16;
       glow.setAttribute("opacity", targetOpacity.toFixed(2));
     }
 
     if (id === "violin_1" || id === "violin_2" || id === "cello") {
       const bow = document.getElementById(`bow-${id}`);
       if (bow) {
-        const amp = !isFaulted && vel > 0 ? (id === "cello" ? 13 : 10) : 0;
+        const amp = !isSilent && vel > 0 ? (id === "cello" ? 13 : 10) : 0;
         const dx = bowWave * amp * (id === "violin_2" ? -1 : 1);
         bow.setAttribute("transform", `translate(${dx.toFixed(1)}, 0)`);
       }
     }
 
     if (id === "piano" && el.pianoKeyGlow) {
-      el.pianoKeyGlow.setAttribute("opacity", !isFaulted && vel > 0 ? "0.75" : "0");
+      el.pianoKeyGlow.setAttribute("opacity", !isSilent && vel > 0 ? "0.75" : "0");
     }
 
-    if (!isFaulted && vel > 0 && nowPerf - state.lastNoteSpawnByAgent[id] > 820 + Math.random() * 500) {
+    if (!isSilent && vel > 0 && nowPerf - state.lastNoteSpawnByAgent[id] > 820 + Math.random() * 500) {
       state.lastNoteSpawnByAgent[id] = nowPerf;
       spawnFloatingNote(id);
     }
@@ -1450,6 +1797,7 @@ function updateLatencyNote(val) {
 }
 
 el.btnStartStop.addEventListener("click", async () => {
+  if (state.clientRole === "spectator") return;
   await audio.ensureContext();
   if (state.running) {
     sendWs({ action: "stop" });
@@ -1463,11 +1811,13 @@ el.volumeSlider.addEventListener("input", () => {
 });
 
 el.btnHealAll.addEventListener("click", () => {
+  if (state.clientRole === "spectator") return;
   sendWs({ action: "heal_all" });
 });
 
 if (el.chkUseOllama) {
   el.chkUseOllama.addEventListener("change", () => {
+    if (state.clientRole === "spectator") return;
     sendWs({
       action: "set_ollama",
       use_ollama: el.chkUseOllama.checked,
@@ -1478,6 +1828,7 @@ if (el.chkUseOllama) {
 
 if (el.ollamaModelSelect) {
   el.ollamaModelSelect.addEventListener("change", () => {
+    if (state.clientRole === "spectator") return;
     sendWs({
       action: "set_ollama",
       use_ollama: el.chkUseOllama ? el.chkUseOllama.checked : false,
@@ -1491,9 +1842,14 @@ if (el.btnSyncAction) {
     await audio.ensureContext();
     const mode = el.syncActionBanner?.dataset.mode;
     if (mode === "resume") {
+      if (state.clientRole === "spectator") return;
       sendWs({ action: "resume" });
     } else if (mode === "repair_quorum") {
+      if (state.clientRole === "spectator") return;
       sendWs({ action: "heal_all" });
+    } else if (mode === "recover_maestro") {
+      if (state.clientRole === "spectator") return;
+      sendWs({ action: "maestro_fault", enabled: false });
     } else {
       sendWs({ action: "request_sync" });
     }
@@ -1534,6 +1890,7 @@ el.chkAutoChaos12.addEventListener("change", () => {
 
 document.querySelectorAll("[data-directive]").forEach((btn) => {
   btn.addEventListener("click", () => {
+    if (state.clientRole === "spectator") return;
     const dir = btn.getAttribute("data-directive");
     if (dir !== "cadenza_toggle") {
       state.pendingDirective = dir;

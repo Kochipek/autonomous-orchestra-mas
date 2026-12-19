@@ -114,6 +114,7 @@ class MeasureBundle(BaseModel):
     buffered_events_count: int = 0
     dynamic_plateau: int = 0
     quorum_hold: bool = False
+    maestro_faulted: bool = False
     healthy_count: int = 4
     rebuffered: bool = False
     agent_timings: List[AgentTimingMetrics]

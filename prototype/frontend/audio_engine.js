@@ -49,6 +49,7 @@ export class OrchestraAudioEngine {
     this.masterVolume = 0.78;
     this.mutedAgents = new Set();
     this.faultMutedAgents = new Set();
+    this.maestroHaltedAgents = new Set();
     this.scheduledEventIds = new Set();
     this.eventIdsByMeasure = new Map();
     this.activeNodes = new Set();
@@ -90,7 +91,8 @@ export class OrchestraAudioEngine {
 
       for (const [agent, panVal] of Object.entries(CHANNEL_PAN)) {
         const gain = this.ctx.createGain();
-        const isSilent = this.mutedAgents.has(agent) || this.faultMutedAgents.has(agent);
+        const isSilent =
+          this.mutedAgents.has(agent) || this.faultMutedAgents.has(agent) || this.maestroHaltedAgents.has(agent);
         gain.gain.value = isSilent ? 0.0 : 1.0;
         const panner = this.ctx.createStereoPanner();
         panner.pan.value = panVal;
@@ -217,7 +219,8 @@ export class OrchestraAudioEngine {
   _applyBusGain(agent, timeConst = 0.012) {
     const bus = this.channelBuses[agent];
     if (bus && this.ctx) {
-      const isSilent = this.mutedAgents.has(agent) || this.faultMutedAgents.has(agent);
+      const isSilent =
+        this.mutedAgents.has(agent) || this.faultMutedAgents.has(agent) || this.maestroHaltedAgents.has(agent);
       bus.gain.gain.setTargetAtTime(isSilent ? 0.0 : 1.0, this.ctx.currentTime, timeConst);
     }
   }
@@ -258,8 +261,25 @@ export class OrchestraAudioEngine {
     }
   }
 
+  setMaestroHalted(agent, isHalted) {
+    if (isHalted) {
+      this.maestroHaltedAgents.add(agent);
+    } else {
+      this.maestroHaltedAgents.delete(agent);
+    }
+    this._applyBusGain(agent, 0.028);
+  }
+
+  clearMaestroHalts() {
+    this.maestroHaltedAgents.clear();
+    for (const agent of Object.keys(CHANNEL_PAN)) {
+      this._applyBusGain(agent, 0.012);
+    }
+  }
+
   clearFaultMutes() {
     this.faultMutedAgents.clear();
+    this.maestroHaltedAgents.clear();
     for (const agent of Object.keys(CHANNEL_PAN)) {
       this._applyBusGain(agent, 0.008);
     }

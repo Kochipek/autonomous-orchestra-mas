@@ -186,6 +186,7 @@ MUTATING_ACTIONS: Set[str] = {
     "set_latency",
     "set_ollama",
     "agent_fault",
+    "maestro_fault",
     "heal_all",
     "violin1_fault",
     "auto_chaos_m12",
@@ -320,6 +321,8 @@ async def orchestra_ws(
                     agent=str(msg.get("agent", "")),
                     enabled=bool(msg.get("enabled", True)),
                 )
+            elif action == "maestro_fault":
+                await sess.scheduler.inject_maestro_fault(enabled=bool(msg.get("enabled", True)))
             elif action == "heal_all":
                 await sess.scheduler.heal_all_faults()
             elif action == "violin1_fault":

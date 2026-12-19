@@ -32,6 +32,16 @@
 +!read_or_reset_levels(_, V1, V2, P, C)
     <- read_hall_levels(V1, V2, P, C).
 
+// CASE 0: MaestroAgent incapacitated (stomach ache) -> announce halt in AcousticSpaceArtifact
++!deliberate_and_publish(
+    Seq, Measure, BaseBpm, DeadlineMs, Harmony, IsCadenza, "maestro_unwell", FaultedCsv,
+    _, _, _, _, _, _, _
+)
+    <- Dir = "MaestroAgent unwell (stomach ache) — stopped conducting; musicians must halt independently.";
+       Reason = "Stomach ache! Stopping baton — cannot conduct until recovery.";
+       .print("[MaestroAgent/Jason] M", Measure, " MAESTRO UNWELL -> halting baton");
+       publish_maestro_decision(Seq, Measure, "maestro_unwell", Dir, BaseBpm, "true", "", Reason, Harmony, IsCadenza, FaultedCsv, DeadlineMs, 12.0).
+
 // CASE 1: Crisis detected in AcousticSpaceArtifact (1 silent instrument -> -4% tempo)
 +!deliberate_and_publish(
     Seq, Measure, BaseBpm, DeadlineMs, Harmony, IsCadenza, _, FaultedCsv,

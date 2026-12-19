@@ -66,6 +66,7 @@ class MoiseOrganization:
         self.manual_cadenza: bool = False
         self.forced_directive: Optional[str] = None
         self.faulted_agents: Set[str] = set()
+        self.maestro_faulted: bool = False
         self.compensation_map: Dict[str, str] = {}
 
     def reset(self) -> None:
@@ -83,6 +84,7 @@ class MoiseOrganization:
         self.manual_cadenza = False
         self.forced_directive = None
         self.faulted_agents.clear()
+        self.maestro_faulted = False
         self.compensation_map.clear()
 
     def inject_fault(self, agent: str) -> None:
@@ -268,6 +270,18 @@ class MoiseOrganization:
                     role="Musician",
                     target_agents=["violin_1", "violin_2", "piano", "cello"],
                     description=f"Dynamic plateau active ({label}) until MaestroAgent issues Normal or opposite dynamic.",
+                    active=True,
+                )
+            )
+
+        if self.maestro_faulted:
+            norms.append(
+                ActiveNormState(
+                    norm_id="n_maestro_hold",
+                    norm_type="obligation",
+                    role="Conductor",
+                    target_agents=["maestro"],
+                    description="MAESTRO HOLD: MaestroAgent is unwell (stomach ache) — orchestra and measures frozen until Conductor recovers.",
                     active=True,
                 )
             )
