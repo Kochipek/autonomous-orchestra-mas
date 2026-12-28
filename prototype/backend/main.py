@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import math
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -194,6 +195,23 @@ MUTATING_ACTIONS: Set[str] = {
 }
 
 
+def _parse_finite_float(val: Any) -> float:
+    if val is None or isinstance(val, bool):
+        raise ValueError("Expected finite float value")
+    num = float(val)
+    if not math.isfinite(num):
+        raise ValueError("Expected finite float value")
+    return num
+
+
+def _parse_int(val: Any) -> int:
+    if val is None or isinstance(val, bool):
+        raise ValueError("Expected integer value")
+    if isinstance(val, float) and not val.is_integer():
+        raise ValueError("Expected integer value")
+    return int(val)
+
+
 @app.get("/")
 async def serve_index() -> FileResponse:
     return FileResponse(FRONTEND_DIR / "index.html")
@@ -273,79 +291,96 @@ async def orchestra_ws(
 
         while True:
             raw = await ws.receive_text()
-            msg = json.loads(raw)
-            action = str(msg.get("action", ""))
+            action = ""
+            try:
+                msg = json.loads(raw)
+                if not isinstance(msg, dict):
+                    raise TypeError("WebSocket message must be a JSON object")
+                action = str(msg.get("action", ""))
 
-            # Enforce read-only Spectator mode in shared JaCaMo room
-            current_role = sess.manager.get_role(ws)
-            if action in MUTATING_ACTIONS and current_role != "controller":
+                # Enforce read-only Spectator mode in shared JaCaMo room
+                current_role = sess.manager.get_role(ws)
+                if action in MUTATING_ACTIONS and current_role != "controller":
+                    await ws.send_text(
+                        json.dumps(
+                            {
+                                "type": "control_ack",
+                                "action": action,
+                                "rejected": True,
+                                "message": "Read-only Spectator mode: another tab currently controls the live JaCaMo JVM session.",
+                            },
+                            ensure_ascii=False,
+                        )
+                    )
+                    continue
+
+                if action == "start":
+                    bpm = msg.get("bpm")
+                    await sess.scheduler.start(bpm=_parse_finite_float(bpm) if bpm is not None else None)
+                elif action == "stop":
+                    await sess.scheduler.stop()
+                elif action == "pause":
+                    await sess.scheduler.pause(reason=str(msg.get("reason", "Paused by client.")))
+                elif action == "resume":
+                    await sess.scheduler.resume()
+                elif action == "request_sync":
+                    sync_payload = sess.scheduler.get_mid_stream_sync_payload()
+                    if sync_payload:
+                        sync_payload["session_id"] = sess.session_id
+                        sync_payload["client_role"] = current_role
+                        await ws.send_text(json.dumps(sync_payload, ensure_ascii=False))
+                elif action == "set_bpm":
+                    await sess.scheduler.set_bpm(_parse_finite_float(msg.get("bpm", 72)))
+                elif action in ("set_latency", "set_ollama"):
+                    lat = msg.get("latency_ms")
+                    await sess.scheduler.set_latency(
+                        latency_ms=_parse_int(lat) if lat is not None else None,
+                        use_ollama=msg.get("use_ollama"),
+                        ollama_model=msg.get("ollama_model"),
+                    )
+                elif action == "agent_fault":
+                    await sess.scheduler.inject_agent_fault(
+                        agent=str(msg.get("agent", "")),
+                        enabled=bool(msg.get("enabled", True)),
+                    )
+                elif action == "maestro_fault":
+                    await sess.scheduler.inject_maestro_fault(enabled=bool(msg.get("enabled", True)))
+                elif action == "heal_all":
+                    await sess.scheduler.heal_all_faults()
+                elif action == "violin1_fault":
+                    await sess.scheduler.inject_agent_fault("violin_1", bool(msg.get("enabled", True)))
+                elif action == "auto_chaos_m12":
+                    await sess.scheduler.set_auto_chaos_m12(bool(msg.get("enabled", False)))
+                elif action == "directive":
+                    await sess.scheduler.trigger_directive(str(msg.get("directive", "crescendo")))
+                elif action == "clock_ping":
+                    await ws.send_text(
+                        json.dumps(
+                            {
+                                "type": "clock_pong",
+                                "client_ts": msg.get("client_ts"),
+                                "server_elapsed_ms": sess.scheduler.get_status()["elapsed_ms"],
+                                "engine_mode": sess.scheduler.engine_mode,
+                                "jacamo_connected": sess.scheduler.allow_jacamo and sess.scheduler.jacamo_bridge.is_connected,
+                                "paused": sess.scheduler.paused,
+                                "client_role": current_role,
+                                "server_wall_ms": round(time.time() * 1000.0, 2),
+                            }
+                        )
+                    )
+            except (json.JSONDecodeError, ValueError, TypeError, KeyError):
                 await ws.send_text(
                     json.dumps(
                         {
                             "type": "control_ack",
                             "action": action,
                             "rejected": True,
-                            "message": "Read-only Spectator mode: another tab currently controls the live JaCaMo JVM session.",
+                            "message": "Invalid command payload",
                         },
                         ensure_ascii=False,
                     )
                 )
                 continue
-
-            if action == "start":
-                bpm = msg.get("bpm")
-                await sess.scheduler.start(bpm=float(bpm) if bpm is not None else None)
-            elif action == "stop":
-                await sess.scheduler.stop()
-            elif action == "pause":
-                await sess.scheduler.pause(reason=str(msg.get("reason", "Paused by client.")))
-            elif action == "resume":
-                await sess.scheduler.resume()
-            elif action == "request_sync":
-                sync_payload = sess.scheduler.get_mid_stream_sync_payload()
-                if sync_payload:
-                    sync_payload["session_id"] = sess.session_id
-                    sync_payload["client_role"] = current_role
-                    await ws.send_text(json.dumps(sync_payload, ensure_ascii=False))
-            elif action == "set_bpm":
-                await sess.scheduler.set_bpm(float(msg.get("bpm", 72)))
-            elif action in ("set_latency", "set_ollama"):
-                lat = msg.get("latency_ms")
-                await sess.scheduler.set_latency(
-                    latency_ms=int(lat) if lat is not None else None,
-                    use_ollama=msg.get("use_ollama"),
-                    ollama_model=msg.get("ollama_model"),
-                )
-            elif action == "agent_fault":
-                await sess.scheduler.inject_agent_fault(
-                    agent=str(msg.get("agent", "")),
-                    enabled=bool(msg.get("enabled", True)),
-                )
-            elif action == "maestro_fault":
-                await sess.scheduler.inject_maestro_fault(enabled=bool(msg.get("enabled", True)))
-            elif action == "heal_all":
-                await sess.scheduler.heal_all_faults()
-            elif action == "violin1_fault":
-                await sess.scheduler.inject_agent_fault("violin_1", bool(msg.get("enabled", True)))
-            elif action == "auto_chaos_m12":
-                await sess.scheduler.set_auto_chaos_m12(bool(msg.get("enabled", False)))
-            elif action == "directive":
-                await sess.scheduler.trigger_directive(str(msg.get("directive", "crescendo")))
-            elif action == "clock_ping":
-                await ws.send_text(
-                    json.dumps(
-                        {
-                            "type": "clock_pong",
-                            "client_ts": msg.get("client_ts"),
-                            "server_elapsed_ms": sess.scheduler.get_status()["elapsed_ms"],
-                            "engine_mode": sess.scheduler.engine_mode,
-                            "jacamo_connected": sess.scheduler.allow_jacamo and sess.scheduler.jacamo_bridge.is_connected,
-                            "paused": sess.scheduler.paused,
-                            "client_role": current_role,
-                            "server_wall_ms": round(time.time() * 1000.0, 2),
-                        }
-                    )
-                )
     except WebSocketDisconnect:
         await sess.manager.disconnect(ws)
         await hub.cleanup_if_empty(sess)

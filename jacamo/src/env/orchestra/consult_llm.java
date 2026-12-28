@@ -30,17 +30,17 @@ public class consult_llm extends DefaultInternalAction {
         String bridgeUrl   = strip(args[0]);
         String agentId     = strip(args[1]);
         String role        = strip(args[2]);
-        int measure        = (int) ((NumberTerm) args[3]).solve();
+        int measure        = asInt(args[3], 1);
         String mood        = strip(args[4]);
         String directive   = strip(args[5]);
         String harmony     = strip(args[6]);
-        int v1             = (int) ((NumberTerm) args[7]).solve();
-        int v2             = (int) ((NumberTerm) args[8]).solve();
-        int p              = (int) ((NumberTerm) args[9]).solve();
-        int c              = (int) ((NumberTerm) args[10]).solve();
+        int v1             = asInt(args[7], 0);
+        int v2             = asInt(args[8], 0);
+        int p              = asInt(args[9], 0);
+        int c              = asInt(args[10], 0);
         boolean canOrn     = "true".equalsIgnoreCase(strip(args[11]));
         String compTargets = strip(args[12]);
-        double deadlineMs  = ((NumberTerm) args[13]).solve();
+        double deadlineMs  = asDouble(args[13], 2500.0);
 
         long t0 = System.nanoTime();
         String json = "{"
@@ -104,7 +104,38 @@ public class consult_llm extends DefaultInternalAction {
         return true;
     }
 
+    private static int asInt(Term t, int fallback) {
+        if (t == null) {
+            return fallback;
+        }
+        try {
+            if (t instanceof NumberTerm) {
+                return (int) Math.round(((NumberTerm) t).solve());
+            }
+            return Integer.parseInt(strip(t).trim());
+        } catch (Exception ignored) {
+            return fallback;
+        }
+    }
+
+    private static double asDouble(Term t, double fallback) {
+        if (t == null) {
+            return fallback;
+        }
+        try {
+            if (t instanceof NumberTerm) {
+                return ((NumberTerm) t).solve();
+            }
+            return Double.parseDouble(strip(t).trim());
+        } catch (Exception ignored) {
+            return fallback;
+        }
+    }
+
     private static String strip(Term t) {
+        if (t == null) {
+            return "";
+        }
         if (t instanceof StringTerm) {
             return ((StringTerm) t).getString();
         }

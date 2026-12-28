@@ -16,8 +16,13 @@ from prototype.backend.agents import (
 from prototype.backend.artifacts import AcousticSpaceArtifact, MetronomeArtifact, SheetMusicArtifact
 from prototype.backend.harmony_guardian import HarmonyGuardian
 from prototype.backend.jacamo_bridge import JaCaMoBridge
-from prototype.backend.llm_interpreter import LLMInterpreter
-from prototype.backend.main import SessionHub
+from prototype.backend.llm_interpreter import (
+    LLMInterpreter,
+    LLMOutputValidator,
+    LLMValidationResult,
+    validate_and_sanitize_decision,
+)
+from prototype.backend.main import SessionHub, app
 from prototype.backend.models import (
     AgentDecisionDetail,
     JaCaMoMaestroDecisionRequest,
@@ -501,6 +506,351 @@ def test_maestro_illness_pauses_measures_and_resumes_on_recovery():
         assert len(hold_msgs) == 2
         assert hold_msgs[0]["active"] is True and hold_msgs[1]["active"] is False
         assert any(e.get("type") == "session_resumed" for e in events)
+
+    asyncio.run(run())
+
+
+# ---------- [A1-c] LLMOutputValidator two-stage sanitize/reject tests ----------
+
+def test_llm_output_validator_sanitizes_single_violation_and_blocks_ornament():
+    # Invalid articulation -> "legato", source="ollama_sanitized"
+    r_art = validate_and_sanitize_decision(
+        {
+            "velocity_adjustment": "+6",
+            "articulation": "wild_shredding",
+            "octave_shift": 0,
+            "ornamentation": "none",
+            "reasoning": "Warm baroque phrase.",
+        },
+        velocity_obligation=0,
+        can_ornament=False,
+    )
+    assert r_art.source == "ollama_sanitized"
+    assert r_art.violations == ["articulation"]
+    assert r_art.decision is not None
+    assert r_art.decision.articulation == "legato"
+    assert "[Sanitized: articulation]" in r_art.decision.reasoning
+
+    # can_ornament=False with valid ornament -> blocked to "none", source="ollama_sanitized"
+    r_orn = validate_and_sanitize_decision(
+        {
+            "velocity_adjustment": "+4",
+            "articulation": "legato_vibrato",
+            "octave_shift": 0,
+            "ornamentation": "baroque_trill_beat_2",
+            "reasoning": "Trying trill without permission.",
+        },
+        velocity_obligation=0,
+        can_ornament=False,
+    )
+    assert r_orn.source == "ollama_sanitized"
+    assert r_orn.violations == ["ornamentation"]
+    assert r_orn.decision is not None
+    assert r_orn.decision.ornamentation == "none"
+
+    # Invalid velocity_adjustment -> falls back to velocity_obligation
+    r_vel = LLMOutputValidator.validate_and_sanitize_decision(
+        {
+            "velocity_adjustment": "+999",
+            "articulation": "staccato",
+            "octave_shift": 0,
+            "ornamentation": "none",
+            "reasoning": "",
+        },
+        velocity_obligation=12,
+        can_ornament=False,
+    )
+    assert r_vel.source == "ollama_sanitized"
+    assert r_vel.violations == ["velocity_adjustment"]
+    assert r_vel.decision is not None
+    assert r_vel.decision.velocity_adjustment == "+12"
+    assert r_vel.decision.reasoning.startswith("Ollama LLM interpretation applied.")
+
+    # Out-of-range octave_shift -> clamped to 1, reasoning truncated <= 220
+    long_reason = "x" * 300
+    r_oct = validate_and_sanitize_decision(
+        {
+            "velocity_adjustment": "-5",
+            "articulation": "marcato",
+            "octave_shift": 4,
+            "ornamentation": "none",
+            "reasoning": long_reason,
+        },
+        velocity_obligation=0,
+        can_ornament=False,
+    )
+    assert r_oct.source == "ollama_sanitized"
+    assert r_oct.violations == ["octave_shift"]
+    assert r_oct.decision is not None
+    assert r_oct.decision.octave_shift == 1
+    assert len(r_oct.decision.reasoning) <= 220
+
+    # Valid payload with allowed ornament when can_ornament=True -> source="ollama"
+    r_ok = validate_and_sanitize_decision(
+        {
+            "velocity_adjustment": "+8",
+            "articulation": "cantabile_expressive",
+            "octave_shift": 0,
+            "ornamentation": "passing_tone_on_beat_4",
+            "reasoning": "Expressive cadenza.",
+        },
+        velocity_obligation=0,
+        can_ornament=True,
+    )
+    assert r_ok.source == "ollama"
+    assert r_ok.violations == []
+    assert r_ok.decision is not None
+    assert r_ok.decision.ornamentation == "passing_tone_on_beat_4"
+
+
+def test_llm_output_validator_rejects_two_or_more_violations_and_non_dict():
+    r_multi = validate_and_sanitize_decision(
+        {
+            "velocity_adjustment": "LOUD",
+            "articulation": "metal_tremolo",
+            "octave_shift": 0,
+            "ornamentation": "none",
+            "reasoning": "Bad multi-field output.",
+        },
+        velocity_obligation=0,
+        can_ornament=False,
+    )
+    assert r_multi.source == "ollama_rejected"
+    assert r_multi.decision is None
+    assert "articulation" in r_multi.violations and "velocity_adjustment" in r_multi.violations
+
+    r_list = validate_and_sanitize_decision(["not", "a", "dict"])
+    assert r_list.source == "ollama_rejected"
+    assert r_list.decision is None
+    assert r_list.violations == ["payload_not_dict"]
+
+    async def run():
+        llm = LLMInterpreter(random_seed=7)
+        llm.configure(simulated_latency_ms=3000, use_ollama=True)
+
+        async def fake_query(**_kwargs):
+            return LLMValidationResult(
+                decision=None,
+                source="ollama_rejected",
+                violations=["articulation", "velocity_adjustment"],
+            )
+
+        llm._query_ollama = fake_query  # type: ignore[method-assign]
+        t0 = time.perf_counter()
+        decision, source = await llm.interpret(
+            "violin_1", "Concertmaster", 2, "D Major -> A Major", "serene", "Normal",
+            {"piano": 66, "violin_1": 76}, 0, False, [],
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        assert source == "ollama_rejected"
+        assert "LLMOutputValidator rejected:" in decision.reasoning
+        assert elapsed_ms < 500.0  # must NOT sleep simulated_latency_ms
+
+    asyncio.run(run())
+
+
+# ---------- [B1] WebSocket malformed JSON / invalid BPM guard ----------
+
+def test_websocket_malformed_json_and_invalid_bpm_do_not_disconnect():
+    from fastapi.testclient import TestClient
+
+    client = TestClient(app)
+    with client.websocket_connect("/ws/orchestra?session_id=test-b1") as ws:
+        initial = ws.receive_json()
+        assert initial["type"] == "state_snapshot"
+
+        # Malformed JSON must return rejected control_ack and keep socket alive
+        ws.send_text("{this is not valid json")
+        ack1 = ws.receive_json()
+        assert ack1 == {
+            "type": "control_ack",
+            "action": "",
+            "rejected": True,
+            "message": "Invalid command payload",
+        }
+
+        # Invalid BPM type must return rejected control_ack and keep socket alive
+        ws.send_json({"action": "set_bpm", "bpm": "not-a-number"})
+        ack2 = ws.receive_json()
+        assert ack2["type"] == "control_ack"
+        assert ack2["action"] == "set_bpm"
+        assert ack2["rejected"] is True
+        assert ack2["message"] == "Invalid command payload"
+
+        # Non-object JSON must also be rejected cleanly
+        ws.send_text("[1, 2, 3]")
+        ack3 = ws.receive_json()
+        assert ack3["type"] == "control_ack"
+        assert ack3["rejected"] is True
+
+        # Same connection must still respond to clock_ping
+        ws.send_json({"action": "clock_ping", "client_ts": 42})
+        pong = ws.receive_json()
+        assert pong["type"] == "clock_pong"
+        assert pong["client_ts"] == 42
+
+
+# ---------- [B2-a] Scheduler auto-recovery & clean stop on 3 consecutive errors ----------
+
+def test_scheduler_recovers_single_error_and_stops_cleanly_after_three_consecutive():
+    async def run():
+        # Part 1: Single transient error on M2 -> emits warn, serves fallback, recovers on M3
+        events_1 = []
+
+        async def capture_1(msg):
+            events_1.append(msg)
+
+        sched_1 = LookAheadSyncScheduler(broadcast=capture_1, allow_jacamo=False)
+        sched_1.PRE_ROLL_LEAD_SEC = 0.01
+        sched_1.llm.configure(simulated_latency_ms=5, use_ollama=False)
+        orig_compute_1 = sched_1._compute_next_measure
+        calls_1 = {"n": 0}
+
+        async def flaky_compute(available_window_ms: float, replace_measure=None):
+            calls_1["n"] += 1
+            if calls_1["n"] == 2:
+                raise RuntimeError("transient glitch on M2")
+            bundle = await orig_compute_1(available_window_ms=available_window_ms, replace_measure=replace_measure)
+            bundle.measure_duration_ms = 60.0
+            bundle.measure_start_offset_ms = (bundle.measure - 1) * 60.0
+            sched_1._buffered_bundles[bundle.measure] = bundle
+            if calls_1["n"] >= 3:
+                sched_1.running = False
+            return bundle
+
+        sched_1._compute_next_measure = flaky_compute  # type: ignore[method-assign]
+        sched_1.running = True
+        await sched_1._run_loop()
+
+        warn_events = [e for e in events_1 if e.get("type") == "system_event" and e.get("level") == "warn"]
+        assert len(warn_events) == 1
+        assert "transient glitch on M2" in warn_events[0]["detail"]
+        assert not any(e.get("type") == "session_stopped" for e in events_1)
+
+        # Part 2: 3 consecutive errors -> stops cleanly and emits session_stopped
+        events_2 = []
+
+        async def capture_2(msg):
+            events_2.append(msg)
+
+        sched_2 = LookAheadSyncScheduler(broadcast=capture_2, allow_jacamo=False)
+        sched_2.PRE_ROLL_LEAD_SEC = 0.01
+        sched_2.llm.configure(simulated_latency_ms=5, use_ollama=False)
+        orig_compute_2 = sched_2._compute_next_measure
+        calls_2 = {"n": 0}
+
+        async def broken_after_m1(available_window_ms: float, replace_measure=None):
+            calls_2["n"] += 1
+            if calls_2["n"] == 1:
+                bundle = await orig_compute_2(available_window_ms=available_window_ms, replace_measure=replace_measure)
+                bundle.measure_duration_ms = 20.0
+                bundle.measure_start_offset_ms = 0.0
+                sched_2._buffered_bundles[1] = bundle
+                return bundle
+            raise RuntimeError(f"persistent failure #{calls_2['n']}")
+
+        sched_2._compute_next_measure = broken_after_m1  # type: ignore[method-assign]
+        sched_2.running = True
+        await sched_2._run_loop()
+
+        assert sched_2.running is False
+        danger_events = [e for e in events_2 if e.get("type") == "system_event" and e.get("level") == "danger"]
+        assert len(danger_events) == 1
+        assert "3 consecutive" in danger_events[0]["detail"]
+        assert any(e.get("type") == "session_stopped" for e in events_2)
+
+        # Part 3: Missing key in _buffered_bundles does not raise KeyError
+        events_3 = []
+
+        async def capture_3(msg):
+            events_3.append(msg)
+            if msg.get("type") == "session_started":
+                # Simulate unexpected missing Measure 1 entry before loop reads it
+                sched_3._buffered_bundles.pop(1, None)
+
+        sched_3 = LookAheadSyncScheduler(broadcast=capture_3, allow_jacamo=False)
+        sched_3.PRE_ROLL_LEAD_SEC = 0.01
+        sched_3.llm.configure(simulated_latency_ms=5, use_ollama=False)
+        orig_compute_3 = sched_3._compute_next_measure
+
+        async def stop_on_m2(available_window_ms: float, replace_measure=None):
+            bundle = await orig_compute_3(available_window_ms=available_window_ms, replace_measure=replace_measure)
+            bundle.measure_duration_ms = 20.0
+            bundle.measure_start_offset_ms = (bundle.measure - 1) * 20.0
+            sched_3._buffered_bundles[bundle.measure] = bundle
+            if bundle.measure >= 2:
+                sched_3.running = False
+            return bundle
+
+        sched_3._compute_next_measure = stop_on_m2  # type: ignore[method-assign]
+        sched_3.running = True
+        await sched_3._run_loop()
+
+        missing_warns = [
+            e for e in events_3
+            if e.get("type") == "system_event" and "missing from buffer" in e.get("detail", "").lower()
+        ]
+        assert len(missing_warns) == 1
+        assert not any(e.get("type") == "session_stopped" for e in events_3)
+
+    asyncio.run(run())
+
+
+# ---------- [B3] Safe octave_shift clamping in process_jacamo_musician_decision ----------
+
+def test_process_jacamo_musician_decision_clamps_out_of_range_octave_shift():
+    async def run():
+        async def noop(_):
+            pass
+
+        bridge = JaCaMoBridge()
+        sched = LookAheadSyncScheduler(broadcast=noop, jacamo_bridge=bridge, allow_jacamo=True)
+        chords = get_chords_for_measure(1)
+
+        for idx, (raw_oct, expected_oct) in enumerate([(5, 1), (-4, -1), ("bad", 0)], start=1):
+            seq = bridge.open_tick(
+                measure=idx,
+                bpm=72.0,
+                base_bpm=72.0,
+                deadline_ms=2500.0,
+                harmonic_context="D Major (I) -> A Major (V)",
+                is_cadenza=False,
+                forced_directive=None,
+                faulted_agents=[],
+                ready_agents=[],
+            )
+            bridge.set_measure_context(
+                seq,
+                {
+                    "measure": idx,
+                    "bpm": 72.0,
+                    "start_offset_ms": 0.0,
+                    "chords": chords,
+                    "harmonic_context": "D Major (I) -> A Major (V)",
+                    "conductor_directive": "Normal",
+                    "is_cadenza": False,
+                    "remaining_deadline_ms": 2000.0,
+                },
+            )
+            resp = await sched.process_jacamo_musician_decision(
+                {
+                    "seq": seq,
+                    "agent": "violin_1",
+                    "measure": idx,
+                    "velocity_adjustment": "+0",
+                    "articulation": "legato",
+                    "octave_shift": raw_oct,
+                    "ornamentation": "none",
+                    "reasoning": f"Test raw_oct={raw_oct}",
+                    "source": "jacamo_bdi",
+                    "llm_ms": 5.0,
+                    "total_ms": 10.0,
+                    "faulted": False,
+                }
+            )
+            assert resp["ok"] is True
+            stored = bridge._musician_results[seq]["violin_1"]
+            assert stored["decision"].decision.octave_shift == expected_oct
 
     asyncio.run(run())
 

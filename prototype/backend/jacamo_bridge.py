@@ -16,12 +16,12 @@ class JaCaMoBridge:
 
     def __init__(self) -> None:
         self.boot_id: str = uuid.uuid4().hex[:12]
-        self._last_heartbeat: float = 0.0
+        self._last_heartbeat: Optional[float] = None
         self.engine_info: str = "JaCaMo 1.3.1 JVM"
 
         self._seq: int = 0
         self._current_tick: Optional[Dict[str, Any]] = None
-        self._tick_event: asyncio.Event = asyncio.Event()
+        self._tick_event: Optional[asyncio.Event] = None
 
         # Per-seq synchronization barriers
         self._maestro_futures: Dict[int, asyncio.Future[Dict[str, Any]]] = {}
@@ -32,7 +32,7 @@ class JaCaMoBridge:
 
     @property
     def is_connected(self) -> bool:
-        return (time.monotonic() - self._last_heartbeat) < self.HEARTBEAT_TTL_SEC
+        return self._last_heartbeat is not None and (time.monotonic() - self._last_heartbeat) < self.HEARTBEAT_TTL_SEC
 
     def record_heartbeat(self, engine_info: Optional[str] = None) -> bool:
         was_connected = self.is_connected
@@ -77,7 +77,8 @@ class JaCaMoBridge:
         }
 
         # Wake up MetronomeArtifact.java long-poll immediately
-        self._tick_event.set()
+        if self._tick_event is not None:
+            self._tick_event.set()
         self._tick_event = asyncio.Event()
 
         # Cleanup old seqs
@@ -98,6 +99,8 @@ class JaCaMoBridge:
         if self._current_tick and self._current_tick["seq"] > effective_last_seq:
             return self._current_tick
 
+        if self._tick_event is None:
+            self._tick_event = asyncio.Event()
         ev = self._tick_event
         try:
             await asyncio.wait_for(ev.wait(), timeout=timeout_sec)

@@ -27,18 +27,18 @@ public class submit_decision extends DefaultInternalAction {
     @Override
     public Object execute(TransitionSystem ts, Unifier un, Term[] args) throws Exception {
         String bridgeUrl      = strip(args[0]);
-        int seq               = (int) ((NumberTerm) args[1]).solve();
+        int seq               = asInt(args[1], 0);
         String agentId        = strip(args[2]);
         String role           = strip(args[3]);
-        int measure           = (int) ((NumberTerm) args[4]).solve();
+        int measure           = asInt(args[4], 1);
         String velDelta       = strip(args[5]);
         String articulation   = strip(args[6]);
-        int octaveShift       = (int) ((NumberTerm) args[7]).solve();
+        int octaveShift       = Math.max(-1, Math.min(1, asInt(args[7], 0)));
         String ornamentation  = strip(args[8]);
         String reasoning      = strip(args[9]);
         String source         = strip(args[10]);
-        double llmMs          = ((NumberTerm) args[11]).solve();
-        double totalMs        = ((NumberTerm) args[12]).solve();
+        double llmMs          = asDouble(args[11], 0.0);
+        double totalMs        = asDouble(args[12], 8.0);
         boolean isFaulted     = "true".equalsIgnoreCase(strip(args[13]));
         String compTargetsCsv = strip(args[14]);
         String compStrategy   = strip(args[15]);
@@ -92,7 +92,38 @@ public class submit_decision extends DefaultInternalAction {
         return true;
     }
 
+    private static int asInt(Term t, int fallback) {
+        if (t == null) {
+            return fallback;
+        }
+        try {
+            if (t instanceof NumberTerm) {
+                return (int) Math.round(((NumberTerm) t).solve());
+            }
+            return Integer.parseInt(strip(t).trim());
+        } catch (Exception ignored) {
+            return fallback;
+        }
+    }
+
+    private static double asDouble(Term t, double fallback) {
+        if (t == null) {
+            return fallback;
+        }
+        try {
+            if (t instanceof NumberTerm) {
+                return ((NumberTerm) t).solve();
+            }
+            return Double.parseDouble(strip(t).trim());
+        } catch (Exception ignored) {
+            return fallback;
+        }
+    }
+
     private static String strip(Term t) {
+        if (t == null) {
+            return "";
+        }
         if (t instanceof StringTerm) {
             return ((StringTerm) t).getString();
         }

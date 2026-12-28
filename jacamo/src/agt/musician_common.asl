@@ -55,13 +55,48 @@
            V1, V2, P, C, CanOrn, CompTargets, DeadlineMs,
            VelDelta, Art, Oct, Orn, Reason, Src, LlmMs
        );
+       !validate_llm_proposal(CanOrn, Oct, Orn, ValidOct, ValidOrn);
        !combine_bdi_thought(PlanThought, Reason, FinalReason);
        TotalMs = LlmMs + 8.0;
        orchestra.submit_decision(
-           Url, Seq, Me, Role, Measure, VelDelta, Art, Oct, Orn, FinalReason, Src, LlmMs, TotalMs,
+           Url, Seq, Me, Role, Measure, VelDelta, Art, ValidOct, ValidOrn, FinalReason, Src, LlmMs, TotalMs,
            "false", CompTargets, CompStrategy, AvgVel
        );
        record_agent_level(Measure, Me, AvgVel).
+
+// Failure recovery plan ([B3]): never drop a measure intention silently if an internal action fails
+-!perform_measure(
+    Seq, Me, Role, Url, Measure, _, _, _, _, _,
+    _, _, _, _, _, CompTargets
+)
+    <- .print("[", Me, "/Jason-FAILURE] M", Measure, " perform_measure failed -> submitting safe legato_safe/+0 fallback.");
+       .concat("Jason BDI failure plan on Measure ", Measure, " -> committed safe legato_safe/+0 fallback.", FailReason);
+       orchestra.submit_decision(
+           Url, Seq, Me, Role, Measure, "+0", "legato_safe", 0, "none", FailReason,
+           "deadline_fallback", 0.0, 4.0, "false", CompTargets, "auto", AvgVel
+       );
+       record_agent_level(Measure, Me, AvgVel).
+
+// Lightweight BDI Veto Filter ([A1-c]): agent-side sanity check before submitting LLM proposal
++!validate_llm_proposal(CanOrn, OctIn, OrnIn, OctOut, OrnOut)
+    <- !veto_ornament(CanOrn, OrnIn, OrnOut);
+       !clamp_octave(OctIn, OctOut).
+
++!veto_ornament("false", OrnIn, "none")
+    : OrnIn \== "none"
+    <- ?agent_id(Me);
+       .print("[", Me, "/Jason-BDI] VETO: ornamentation '", OrnIn, "' denied (can_ornament=false) -> 'none'.").
++!veto_ornament(_, OrnIn, OrnIn).
+
++!clamp_octave(OctIn, 0)
+    : .number(OctIn) & (OctIn > 1 | OctIn < -1)
+    <- ?agent_id(Me);
+       .print("[", Me, "/Jason-BDI] VETO: octave_shift ", OctIn, " out of [-1, 1] -> clamped to 0.").
++!clamp_octave(OctIn, 0)
+    : not .number(OctIn)
+    <- ?agent_id(Me);
+       .print("[", Me, "/Jason-BDI] VETO: non-numeric octave_shift -> clamped to 0.").
++!clamp_octave(OctIn, OctIn).
 
 +!combine_bdi_thought("", Reason, Reason).
 +!combine_bdi_thought(PlanThought, Reason, FinalReason)

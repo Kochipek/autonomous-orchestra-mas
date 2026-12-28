@@ -33,6 +33,10 @@ from .score_canon_d import INSTRUMENT_CHANNELS, get_cycle_measure, midi_to_name
 BroadcastFn = Callable[[Dict[str, Any]], Awaitable[None]]
 
 
+class JaCaMoRequiredError(RuntimeError):
+    """Raised when strict --require-jacamo mode loses JVM availability."""
+
+
 class LookAheadSyncScheduler:
     """
     Look-Ahead Measure Buffering & Measure-Batched Timestamped MIDI Scheduler ([SYNC-01 / 7-B]).
@@ -46,6 +50,7 @@ class LookAheadSyncScheduler:
     PRE_ROLL_LEAD_SEC = 0.40
     PREEMPTIVE_REBUFFER_MIN_MS = 750.0
     MAESTRO_HALT_STAGGER_SEC = 0.14
+    MAX_CONSECUTIVE_ERRORS = 3
 
     def __init__(
         self,
@@ -97,9 +102,8 @@ class LookAheadSyncScheduler:
         self._maestro_halted_agents: Set[str] = set()
         self._maestro_halt_seq: int = 0
         self._pause_started_wall: float = 0.0
-        self._resume_event: asyncio.Event = asyncio.Event()
-        self._resume_event.set()
-        self._fault_changed_event: asyncio.Event = asyncio.Event()
+        self._resume_event_obj: Optional[asyncio.Event] = None
+        self._fault_changed_event_obj: Optional[asyncio.Event] = None
         self._fault_version: int = 0
         self.auto_chaos_m12: bool = False
         self._task: Optional[asyncio.Task[None]] = None
@@ -107,6 +111,19 @@ class LookAheadSyncScheduler:
         self._playing_measure: int = 0
         self._buffered_bundles: Dict[int, MeasureBundle] = {}
         self._last_buffered_event_count: int = 0
+
+    @property
+    def _resume_event(self) -> asyncio.Event:
+        if self._resume_event_obj is None:
+            self._resume_event_obj = asyncio.Event()
+            self._resume_event_obj.set()
+        return self._resume_event_obj
+
+    @property
+    def _fault_changed_event(self) -> asyncio.Event:
+        if self._fault_changed_event_obj is None:
+            self._fault_changed_event_obj = asyncio.Event()
+        return self._fault_changed_event_obj
 
     def healthy_instrument_count(self) -> int:
         return sum(1 for m in self.musicians if not m.is_faulted)
@@ -584,7 +601,12 @@ class LookAheadSyncScheduler:
                 ),
                 timeout=budget_sec,
             )
-            src_tag = "jacamo_ollama" if source == "ollama" else "jacamo_bdi"
+            if source == "ollama":
+                src_tag = "jacamo_ollama"
+            elif source in ("ollama_sanitized", "ollama_rejected"):
+                src_tag = source
+            else:
+                src_tag = "jacamo_bdi"
         except asyncio.TimeoutError:
             sign = "+" if vel_obl >= 0 else ""
             detail = AgentDecisionDetail(
@@ -635,10 +657,19 @@ class LookAheadSyncScheduler:
         comp_targets = [x.strip() for x in comp_csv.split(",") if x.strip()]
         comp_strategy = str(payload.get("comp_strategy", "auto"))
 
+        raw_oct = payload.get("octave_shift", 0)
+        if raw_oct is None or isinstance(raw_oct, bool):
+            safe_octave_shift = 0
+        else:
+            try:
+                safe_octave_shift = max(-1, min(1, int(raw_oct)))
+            except (TypeError, ValueError):
+                safe_octave_shift = 0
+
         detail = AgentDecisionDetail(
             velocity_adjustment=str(payload.get("velocity_adjustment", "+0")),
             articulation=str(payload.get("articulation", "legato")),
-            octave_shift=int(payload.get("octave_shift", 0)),
+            octave_shift=safe_octave_shift,
             ornamentation=str(payload.get("ornamentation", "none")),
             reasoning=str(payload.get("reasoning", "Jason BDI decision.")),
         )
@@ -934,10 +965,10 @@ class LookAheadSyncScheduler:
                 self._buffered_bundles[bundle.measure] = bundle
                 return bundle
             if self.require_jacamo:
-                raise RuntimeError("JaCaMo 1.3.1 JVM timed out while strict --require-jacamo mode is enabled.")
+                raise JaCaMoRequiredError("JaCaMo 1.3.1 JVM timed out while strict --require-jacamo mode is enabled.")
 
         if self.require_jacamo:
-            raise RuntimeError("JaCaMo 1.3.1 JVM is disconnected while strict --require-jacamo mode is enabled.")
+            raise JaCaMoRequiredError("JaCaMo 1.3.1 JVM is disconnected while strict --require-jacamo mode is enabled.")
 
         # Standalone Python MAS path (zero breakage fallback)
         return await self._compute_measure_via_python(
@@ -1233,10 +1264,146 @@ class LookAheadSyncScheduler:
         self._buffered_bundles[measure] = bundle
         return bundle
 
+    def _build_emergency_fallback_bundle(self, target_measure: int, reason: str = "") -> MeasureBundle:
+        """Builds an instant 0 ms safe fallback MeasureBundle so scheduler glitches never trigger KeyError or silence."""
+        target_measure = max(1, int(target_measure))
+        if target_measure in self.metronome.measure_start_offsets:
+            bpm = self.metronome.current_bpm
+            start_offset_ms = self.metronome.measure_start_offsets[target_measure]
+            dur_ms = self.metronome.measure_durations.get(target_measure, self.metronome.measure_duration_ms(bpm))
+        elif self.metronome.current_measure < target_measure:
+            bpm = self.metronome.current_bpm
+            start_offset_ms = self.metronome.cumulative_offset_ms
+            dur_ms = self.metronome.measure_duration_ms(bpm)
+            while self.metronome.current_measure < target_measure:
+                _, bpm, start_offset_ms, dur_ms = self.metronome.allocate_next_measure()
+        else:
+            bpm = self.metronome.current_bpm
+            dur_ms = self.metronome.measure_duration_ms(bpm)
+            start_offset_ms = self.metronome.cumulative_offset_ms
+            self.metronome.measure_start_offsets[target_measure] = start_offset_ms
+            self.metronome.measure_durations[target_measure] = dur_ms
+            self.metronome.cumulative_offset_ms = start_offset_ms + dur_ms
+
+        chords = self.sheet_music.get_chords(target_measure)
+        harmonic_context = self.sheet_music.get_harmonic_context(target_measure)
+        is_cadenza = False
+        directive = (
+            f"Emergency 0 ms safe fallback active ({reason[:90]})."
+            if reason
+            else "Emergency 0 ms safe fallback active."
+        )
+        prev_acoustic = self.acoustic_space.get_summary(target_measure - 1)
+        maestro_decision = AgentDecisionPayload(
+            agent="maestro",
+            role="Conductor",
+            measure=target_measure,
+            harmonic_context=harmonic_context,
+            conductor_directive=directive,
+            acoustic_feedback=prev_acoustic,
+            decision=AgentDecisionDetail(
+                velocity_adjustment="+0",
+                articulation="legato_safe",
+                octave_shift=0,
+                ornamentation="none",
+                reasoning=directive,
+            ),
+        )
+        maestro_timing = AgentTimingMetrics(
+            agent="maestro",
+            role="Conductor",
+            status="FALLBACK_DEADLINE",
+            perceive_ms=0.5,
+            llm_ms=0.0,
+            harmony_ms=0.0,
+            total_ms=0.5,
+            deadline_ms=round(dur_ms, 1),
+            headroom_ms=round(dur_ms - 0.5, 1),
+            source="deadline_fallback",
+        )
+
+        all_events: List[ScheduledMidiEvent] = []
+        decisions = [maestro_decision]
+        timings = [maestro_timing]
+        harmony_logs: List[HarmonyCorrectionLog] = []
+        for musician in self.musicians:
+            evs, dec, tim, h_logs, avg_vel = musician.build_safe_fallback_measure(
+                measure=target_measure,
+                bpm=bpm,
+                measure_start_offset_ms=start_offset_ms,
+                chords=chords,
+                harmonic_context=harmonic_context,
+                conductor_directive=directive,
+                deadline_ms=dur_ms,
+            )
+            all_events.extend(evs)
+            decisions.append(dec)
+            timings.append(tim)
+            harmony_logs.extend(h_logs)
+            self.acoustic_space.update_agent_level(target_measure, musician.agent_id, avg_vel)
+
+        all_events.sort(key=lambda e: (e.timestamp_ms, e.channel, e.midi))
+        self._last_buffered_event_count = len(all_events)
+        now_elapsed_ms = self.get_elapsed_ms() if self._server_t0 > 0 else 0.0
+        lead_ms = (start_offset_ms - now_elapsed_ms) if self._server_t0 > 0 else (self.PRE_ROLL_LEAD_SEC * 1000.0)
+        norms = self.moise.evaluate_norms(target_measure, is_cadenza, quorum_hold=self.quorum_hold)
+
+        bundle = MeasureBundle(
+            engine_mode=self.engine_mode,
+            measure=target_measure,
+            cycle_measure=get_cycle_measure(target_measure),
+            bpm=bpm,
+            base_bpm=self.metronome.base_bpm,
+            measure_start_offset_ms=round(start_offset_ms, 2),
+            measure_duration_ms=round(dur_ms, 2),
+            computed_at_server_ms=round(now_elapsed_ms, 1),
+            lookahead_lead_ms=round(lead_ms, 1),
+            harmonic_context=harmonic_context,
+            chords=chords,
+            conductor_mood="serene",
+            conductor_directive=directive,
+            is_cadenza=is_cadenza,
+            crisis_active=self.moise.crisis_active,
+            faulted_agents=sorted(self.moise.faulted_agents),
+            compensation_map=dict(self.moise.compensation_map),
+            events=all_events,
+            buffered_events_count=len(all_events),
+            dynamic_plateau=self.moise.dynamic_plateau,
+            quorum_hold=self.quorum_hold,
+            healthy_count=self.healthy_instrument_count(),
+            rebuffered=False,
+            agent_timings=timings,
+            decisions=decisions,
+            norms_active=norms,
+            acoustic_summary=self.acoustic_space.get_summary(target_measure),
+            harmony_logs=harmony_logs,
+        )
+        self._buffered_bundles[target_measure] = bundle
+        return bundle
+
     async def _run_loop(self) -> None:
         try:
+            consecutive_errors = 0
             initial_window = self.metronome.measure_duration_ms()
-            bundle_1 = await self._compute_next_measure(available_window_ms=max(2200.0, initial_window))
+            try:
+                bundle_1 = await self._compute_next_measure(available_window_ms=max(2200.0, initial_window))
+                consecutive_errors = 0
+            except asyncio.CancelledError:
+                raise
+            except JaCaMoRequiredError:
+                raise
+            except Exception as exc:
+                consecutive_errors += 1
+                bundle_1 = self._build_emergency_fallback_bundle(1, reason=str(exc))
+                await self.broadcast({
+                    "type": "system_event",
+                    "level": "warn",
+                    "title": "Measure Recovery Fallback",
+                    "detail": (
+                        f"Measure 1 error ({consecutive_errors}/{self.MAX_CONSECUTIVE_ERRORS}): "
+                        f"{str(exc)[:140]}. Serving safe 0 ms fallback measure."
+                    ),
+                })
 
             self._server_t0 = time.monotonic() + self.PRE_ROLL_LEAD_SEC
             await self.broadcast({
@@ -1260,126 +1427,191 @@ class LookAheadSyncScheduler:
                         break
 
                 self._playing_measure = current_playing
-                playing_bundle = self._buffered_bundles[current_playing]
+                playing_bundle = self._buffered_bundles.get(current_playing)
+                if playing_bundle is None:
+                    playing_bundle = self._build_emergency_fallback_bundle(
+                        current_playing, reason="Missing buffered measure"
+                    )
+                    await self.broadcast({
+                        "type": "system_event",
+                        "level": "warn",
+                        "title": "Measure Recovery Fallback",
+                        "detail": (
+                            f"Measure {current_playing} missing from buffer — "
+                            "generated safe 0 ms fallback bundle to prevent KeyError."
+                        ),
+                    })
+
                 elapsed_ms = self.get_elapsed_ms()
-
-                await self.broadcast({
-                    "type": "measure_playing",
-                    "measure": current_playing,
-                    "bpm": playing_bundle.bpm,
-                    "engine_mode": playing_bundle.engine_mode,
-                    "expected_offset_ms": playing_bundle.measure_start_offset_ms,
-                    "server_elapsed_ms": round(elapsed_ms, 2),
-                    "buffered_events_count": playing_bundle.buffered_events_count,
-                })
-
                 next_start_wall = self._server_t0 + (
                     (playing_bundle.measure_start_offset_ms + playing_bundle.measure_duration_ms) / 1000.0
                 )
 
-                # Enforce Ensemble Quorum >= 2 BEFORE allocating Measure N+1 ([SYNC-06 / 9-A])
-                held = await self._wait_for_ensemble_quorum(
-                    upcoming_measure=current_playing + 1,
-                    wait_current_end_wall=next_start_wall,
-                )
-                if not self.running:
-                    break
-
-                if held:
-                    # Quorum just recovered after HOLD: compute Measure N+1 fresh & re-sync client DAC clocks!
-                    next_bundle = await self._compute_next_measure(
-                        available_window_ms=max(2200.0, self.metronome.measure_duration_ms())
-                    )
-                    resume_offset_ms = next_bundle.measure_start_offset_ms
-                    self._server_t0 = time.monotonic() + self.PRE_ROLL_LEAD_SEC - (resume_offset_ms / 1000.0)
+                try:
                     await self.broadcast({
-                        "type": "session_resumed",
-                        "server_elapsed_ms": round(self.get_elapsed_ms(), 2),
-                        "playing_measure": next_bundle.measure,
-                        "bundles": [next_bundle.model_dump()],
+                        "type": "measure_playing",
+                        "measure": current_playing,
+                        "bpm": playing_bundle.bpm,
+                        "engine_mode": playing_bundle.engine_mode,
+                        "expected_offset_ms": playing_bundle.measure_start_offset_ms,
+                        "server_elapsed_ms": round(elapsed_ms, 2),
+                        "buffered_events_count": playing_bundle.buffered_events_count,
                     })
-                    await asyncio.sleep(self.PRE_ROLL_LEAD_SEC)
-                else:
-                    handled_fault_ver = self._fault_version
-                    remaining_window_ms = max(450.0, (next_start_wall - time.monotonic()) * 1000.0)
-                    next_bundle = await self._compute_next_measure(available_window_ms=remaining_window_ms)
-                    await self.broadcast(next_bundle.model_dump())
 
-                    quorum_rolled_back = False
-                    while self.running:
-                        if self.paused:
-                            await self._resume_event.wait()
-                            if not self.running:
-                                break
-                            next_start_wall = self._server_t0 + (
-                                (playing_bundle.measure_start_offset_ms + playing_bundle.measure_duration_ms) / 1000.0
-                            )
+                    # Enforce Ensemble Quorum >= 2 BEFORE allocating Measure N+1 ([SYNC-06 / 9-A])
+                    held = await self._wait_for_ensemble_quorum(
+                        upcoming_measure=current_playing + 1,
+                        wait_current_end_wall=next_start_wall,
+                    )
+                    if not self.running:
+                        break
 
-                        # Option B: Event-Driven Speculative Buffer Invalidation / Pre-emptive Re-Buffer
-                        if self._fault_version != handled_fault_ver:
-                            handled_fault_ver = self._fault_version
-                            if self.maestro_faulted:
-                                # Maestro unwell: let musicians finish their independent halt cascade before freezing
-                                while self.running and self.maestro_faulted and not self.paused:
-                                    await asyncio.sleep(0.05)
-                                continue
-                            if self.healthy_instrument_count() < self.moise.MIN_ENSEMBLE_QUORUM:
-                                # Quorum breached mid-measure -> cancel speculative N+1 so HOLD activates cleanly after Measure N
-                                cancelled_m = next_bundle.measure
-                                self.metronome.rollback_to_measure(
-                                    current_playing,
-                                    playing_bundle.measure_start_offset_ms + playing_bundle.measure_duration_ms,
-                                )
-                                self._buffered_bundles.pop(cancelled_m, None)
-                                await self.broadcast({"type": "cancel_measure", "measure": cancelled_m})
-                                quorum_rolled_back = True
-                                break
-
-                            rem_ms = (next_start_wall - time.monotonic()) * 1000.0
-                            if rem_ms >= self.PREEMPTIVE_REBUFFER_MIN_MS:
-                                next_bundle = await self._compute_next_measure(
-                                    available_window_ms=rem_ms,
-                                    replace_measure=(next_bundle.measure, next_bundle.measure_start_offset_ms),
-                                )
-                                await self.broadcast(next_bundle.model_dump())
-
-                        sleep_sec = next_start_wall - time.monotonic()
-                        if sleep_sec <= 0:
-                            if self.maestro_faulted and not self.paused:
-                                # Do not advance measure while musicians are completing Maestro-halt cascade
-                                await asyncio.sleep(0.05)
-                                continue
-                            break
-                        self._fault_changed_event.clear()
-                        if self._fault_version != handled_fault_ver:
-                            continue
-                        try:
-                            await asyncio.wait_for(self._fault_changed_event.wait(), timeout=min(0.25, sleep_sec))
-                        except asyncio.TimeoutError:
-                            pass
-
-                    if quorum_rolled_back and self.running:
-                        held_after_rb = await self._wait_for_ensemble_quorum(
-                            upcoming_measure=current_playing + 1,
-                            wait_current_end_wall=next_start_wall,
-                        )
-                        if not self.running:
-                            break
+                    if held:
+                        # Quorum just recovered after HOLD: compute Measure N+1 fresh & re-sync client DAC clocks!
                         next_bundle = await self._compute_next_measure(
                             available_window_ms=max(2200.0, self.metronome.measure_duration_ms())
                         )
-                        if held_after_rb:
-                            resume_offset_ms = next_bundle.measure_start_offset_ms
-                            self._server_t0 = time.monotonic() + self.PRE_ROLL_LEAD_SEC - (resume_offset_ms / 1000.0)
+                        resume_offset_ms = next_bundle.measure_start_offset_ms
+                        self._server_t0 = time.monotonic() + self.PRE_ROLL_LEAD_SEC - (resume_offset_ms / 1000.0)
+                        await self.broadcast({
+                            "type": "session_resumed",
+                            "server_elapsed_ms": round(self.get_elapsed_ms(), 2),
+                            "playing_measure": next_bundle.measure,
+                            "bundles": [next_bundle.model_dump()],
+                        })
+                        await asyncio.sleep(self.PRE_ROLL_LEAD_SEC)
+                    else:
+                        handled_fault_ver = self._fault_version
+                        remaining_window_ms = max(450.0, (next_start_wall - time.monotonic()) * 1000.0)
+                        next_bundle = await self._compute_next_measure(available_window_ms=remaining_window_ms)
+                        await self.broadcast(next_bundle.model_dump())
+
+                        quorum_rolled_back = False
+                        while self.running:
+                            if self.paused:
+                                await self._resume_event.wait()
+                                if not self.running:
+                                    break
+                                next_start_wall = self._server_t0 + (
+                                    (playing_bundle.measure_start_offset_ms + playing_bundle.measure_duration_ms) / 1000.0
+                                )
+
+                            # Option B: Event-Driven Speculative Buffer Invalidation / Pre-emptive Re-Buffer
+                            if self._fault_version != handled_fault_ver:
+                                handled_fault_ver = self._fault_version
+                                if self.maestro_faulted:
+                                    # Maestro unwell: let musicians finish their independent halt cascade before freezing
+                                    while self.running and self.maestro_faulted and not self.paused:
+                                        await asyncio.sleep(0.05)
+                                    continue
+                                if self.healthy_instrument_count() < self.moise.MIN_ENSEMBLE_QUORUM:
+                                    # Quorum breached mid-measure -> cancel speculative N+1 so HOLD activates cleanly after Measure N
+                                    cancelled_m = next_bundle.measure
+                                    self.metronome.rollback_to_measure(
+                                        current_playing,
+                                        playing_bundle.measure_start_offset_ms + playing_bundle.measure_duration_ms,
+                                    )
+                                    self._buffered_bundles.pop(cancelled_m, None)
+                                    await self.broadcast({"type": "cancel_measure", "measure": cancelled_m})
+                                    quorum_rolled_back = True
+                                    break
+
+                                rem_ms = (next_start_wall - time.monotonic()) * 1000.0
+                                if rem_ms >= self.PREEMPTIVE_REBUFFER_MIN_MS:
+                                    next_bundle = await self._compute_next_measure(
+                                        available_window_ms=rem_ms,
+                                        replace_measure=(next_bundle.measure, next_bundle.measure_start_offset_ms),
+                                    )
+                                    await self.broadcast(next_bundle.model_dump())
+
+                            sleep_sec = next_start_wall - time.monotonic()
+                            if sleep_sec <= 0:
+                                if self.maestro_faulted and not self.paused:
+                                    # Do not advance measure while musicians are completing Maestro-halt cascade
+                                    await asyncio.sleep(0.05)
+                                    continue
+                                break
+                            self._fault_changed_event.clear()
+                            if self._fault_version != handled_fault_ver:
+                                continue
+                            try:
+                                await asyncio.wait_for(self._fault_changed_event.wait(), timeout=min(0.25, sleep_sec))
+                            except asyncio.TimeoutError:
+                                pass
+
+                        if quorum_rolled_back and self.running:
+                            held_after_rb = await self._wait_for_ensemble_quorum(
+                                upcoming_measure=current_playing + 1,
+                                wait_current_end_wall=next_start_wall,
+                            )
+                            if not self.running:
+                                break
+                            next_bundle = await self._compute_next_measure(
+                                available_window_ms=max(2200.0, self.metronome.measure_duration_ms())
+                            )
+                            if held_after_rb:
+                                resume_offset_ms = next_bundle.measure_start_offset_ms
+                                self._server_t0 = time.monotonic() + self.PRE_ROLL_LEAD_SEC - (resume_offset_ms / 1000.0)
+                                await self.broadcast({
+                                    "type": "session_resumed",
+                                    "server_elapsed_ms": round(self.get_elapsed_ms(), 2),
+                                    "playing_measure": next_bundle.measure,
+                                    "bundles": [next_bundle.model_dump()],
+                                })
+                                await asyncio.sleep(self.PRE_ROLL_LEAD_SEC)
+                            else:
+                                await self.broadcast(next_bundle.model_dump())
+
+                    consecutive_errors = 0
+
+                except asyncio.CancelledError:
+                    raise
+                except JaCaMoRequiredError:
+                    raise
+                except Exception as exc:
+                    consecutive_errors += 1
+                    try:
+                        await self.broadcast({
+                            "type": "system_event",
+                            "level": "warn",
+                            "title": "Measure Recovery Fallback",
+                            "detail": (
+                                f"Measure {current_playing} error ({consecutive_errors}/{self.MAX_CONSECUTIVE_ERRORS}): "
+                                f"{str(exc)[:140]}. Serving safe 0 ms fallback."
+                            ),
+                        })
+                    except Exception:
+                        pass
+
+                    if consecutive_errors >= self.MAX_CONSECUTIVE_ERRORS:
+                        self.running = False
+                        try:
                             await self.broadcast({
-                                "type": "session_resumed",
-                                "server_elapsed_ms": round(self.get_elapsed_ms(), 2),
-                                "playing_measure": next_bundle.measure,
-                                "bundles": [next_bundle.model_dump()],
+                                "type": "system_event",
+                                "level": "danger",
+                                "title": "Scheduler Error",
+                                "detail": (
+                                    f"Stopped after {consecutive_errors} consecutive measure errors: {str(exc)}"
+                                ),
                             })
-                            await asyncio.sleep(self.PRE_ROLL_LEAD_SEC)
-                        else:
-                            await self.broadcast(next_bundle.model_dump())
+                        except Exception:
+                            pass
+                        try:
+                            await self.broadcast({"type": "session_stopped"})
+                        except Exception:
+                            pass
+                        break
+
+                    fallback_next = self._build_emergency_fallback_bundle(
+                        current_playing + 1, reason=str(exc)
+                    )
+                    try:
+                        await self.broadcast(fallback_next.model_dump())
+                    except Exception:
+                        pass
+                    rem_sec = next_start_wall - time.monotonic()
+                    if rem_sec > 0 and self.running:
+                        await asyncio.sleep(rem_sec)
 
                 old_key = current_playing - 4
                 if old_key in self._buffered_bundles:
@@ -1391,9 +1623,16 @@ class LookAheadSyncScheduler:
             raise
         except Exception as exc:
             self.running = False
-            await self.broadcast({
-                "type": "system_event",
-                "level": "danger",
-                "title": "Scheduler Error",
-                "detail": str(exc),
-            })
+            try:
+                await self.broadcast({
+                    "type": "system_event",
+                    "level": "danger",
+                    "title": "Scheduler Error",
+                    "detail": str(exc),
+                })
+            except Exception:
+                pass
+            try:
+                await self.broadcast({"type": "session_stopped"})
+            except Exception:
+                pass

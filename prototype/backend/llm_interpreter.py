@@ -1,13 +1,178 @@
 from __future__ import annotations
 
 import asyncio
+from dataclasses import dataclass
 import json
 import random
-from typing import Dict, List, Optional, Tuple
+import re
+from typing import Any, Dict, List, Optional, Tuple
 import httpx
 
 from .models import AgentDecisionDetail
 from .moise_org import AGENT_DISPLAY_NAMES
+
+
+@dataclass
+class LLMValidationResult:
+    decision: Optional[AgentDecisionDetail]
+    source: str  # "ollama" | "ollama_sanitized" | "ollama_rejected"
+    violations: List[str]
+
+
+class LLMOutputValidator:
+    """Centralized validator and two-stage sanitizer/rejector for raw Ollama JSON responses ([A1-c])."""
+
+    ALLOWED_ARTICULATIONS = frozenset({
+        "legato",
+        "legato_vibrato",
+        "dolce_legato",
+        "cantabile_expressive",
+        "staccato",
+        "marcato",
+        "baroque_arpeggio",
+        "arpeggiated_bow",
+        "legato_safe",
+        "soft_arpeggio",
+    })
+    ALLOWED_ORNAMENTATIONS = frozenset({
+        "none",
+        "passing_tone_on_beat_4",
+        "baroque_trill_beat_2",
+    })
+    VELOCITY_PATTERN = re.compile(r"^[+-]?\d{1,2}$")
+    MIN_VELOCITY = -30
+    MAX_VELOCITY = 35
+    MAX_REASONING_LEN = 220
+
+    @classmethod
+    def validate_and_sanitize_decision(
+        cls,
+        raw_data: Any,
+        *,
+        velocity_obligation: int = 0,
+        can_ornament: bool = False,
+    ) -> LLMValidationResult:
+        if not isinstance(raw_data, dict):
+            return LLMValidationResult(
+                decision=None,
+                source="ollama_rejected",
+                violations=["payload_not_dict"],
+            )
+
+        violations: List[str] = []
+
+        # 1. articulation whitelist
+        art_raw = raw_data.get("articulation")
+        if isinstance(art_raw, str) and art_raw.strip().lower() in cls.ALLOWED_ARTICULATIONS:
+            articulation = art_raw.strip().lower()
+        else:
+            articulation = "legato"
+            violations.append("articulation")
+
+        # 2. ornamentation whitelist + Moise+ cadenza permission guard
+        orn_raw = raw_data.get("ornamentation")
+        orn_str = orn_raw.strip().lower() if isinstance(orn_raw, str) else ""
+        if orn_str not in cls.ALLOWED_ORNAMENTATIONS:
+            ornamentation = "none"
+            violations.append("ornamentation")
+        elif not can_ornament and orn_str != "none":
+            ornamentation = "none"
+            violations.append("ornamentation")
+        else:
+            ornamentation = orn_str
+
+        # 3. velocity_adjustment strict regex & [-30, +35] range
+        vel_raw = raw_data.get("velocity_adjustment")
+        vel_str: Optional[str] = None
+        if isinstance(vel_raw, str):
+            vel_str = vel_raw.strip()
+        elif isinstance(vel_raw, int) and not isinstance(vel_raw, bool):
+            vel_str = str(vel_raw)
+
+        if vel_str is not None and cls.VELOCITY_PATTERN.fullmatch(vel_str):
+            vel_int = int(vel_str)
+            if cls.MIN_VELOCITY <= vel_int <= cls.MAX_VELOCITY:
+                velocity_adjustment = f"+{vel_int}" if vel_int >= 0 else str(vel_int)
+            else:
+                obl = max(cls.MIN_VELOCITY, min(cls.MAX_VELOCITY, int(velocity_obligation)))
+                velocity_adjustment = f"+{obl}" if obl >= 0 else str(obl)
+                violations.append("velocity_adjustment")
+        else:
+            obl = max(cls.MIN_VELOCITY, min(cls.MAX_VELOCITY, int(velocity_obligation)))
+            velocity_adjustment = f"+{obl}" if obl >= 0 else str(obl)
+            violations.append("velocity_adjustment")
+
+        # 4. octave_shift safe int & [-1, 1] clamp
+        oct_raw = raw_data.get("octave_shift")
+        octave_shift = 0
+        if oct_raw is None or isinstance(oct_raw, bool):
+            violations.append("octave_shift")
+        elif isinstance(oct_raw, int):
+            if oct_raw < -1 or oct_raw > 1:
+                octave_shift = max(-1, min(1, oct_raw))
+                violations.append("octave_shift")
+            else:
+                octave_shift = oct_raw
+        elif isinstance(oct_raw, str) and re.fullmatch(r"[+-]?\d+", oct_raw.strip()):
+            oct_int = int(oct_raw.strip())
+            if oct_int < -1 or oct_int > 1:
+                octave_shift = max(-1, min(1, oct_int))
+                violations.append("octave_shift")
+            else:
+                octave_shift = oct_int
+        else:
+            octave_shift = 0
+            violations.append("octave_shift")
+
+        # 5. reasoning normalization (does not count toward the 2-field musical corruption limit)
+        raw_reason = raw_data.get("reasoning")
+        if isinstance(raw_reason, str) and raw_reason.strip():
+            reasoning = raw_reason.strip()
+        else:
+            reasoning = "Ollama LLM interpretation applied."
+        if len(reasoning) > cls.MAX_REASONING_LEN:
+            reasoning = reasoning[: cls.MAX_REASONING_LEN - 3].rstrip() + "..."
+
+        # Two-stage rejection policy
+        if len(violations) >= 2:
+            return LLMValidationResult(
+                decision=None,
+                source="ollama_rejected",
+                violations=violations,
+            )
+
+        if len(violations) == 1:
+            tag = f" [Sanitized: {violations[0]}]"
+            max_prefix = cls.MAX_REASONING_LEN - len(tag)
+            if len(reasoning) > max_prefix:
+                reasoning = reasoning[: max(0, max_prefix - 3)].rstrip() + "..."
+            reasoning = f"{reasoning}{tag}"
+            return LLMValidationResult(
+                decision=AgentDecisionDetail(
+                    velocity_adjustment=velocity_adjustment,
+                    articulation=articulation,
+                    octave_shift=octave_shift,
+                    ornamentation=ornamentation,
+                    reasoning=reasoning,
+                ),
+                source="ollama_sanitized",
+                violations=violations,
+            )
+
+        return LLMValidationResult(
+            decision=AgentDecisionDetail(
+                velocity_adjustment=velocity_adjustment,
+                articulation=articulation,
+                octave_shift=octave_shift,
+                ornamentation=ornamentation,
+                reasoning=reasoning,
+            ),
+            source="ollama",
+            violations=[],
+        )
+
+
+validate_and_sanitize_decision = LLMOutputValidator.validate_and_sanitize_decision
 
 
 class LLMInterpreter:
@@ -83,7 +248,7 @@ class LLMInterpreter:
         if self.use_ollama:
             try:
                 effective_timeout = max(0.25, timeout_sec if timeout_sec is not None else 2.2)
-                decision = await self._query_ollama(
+                validation = await self._query_ollama(
                     agent=agent,
                     role=role,
                     measure=measure,
@@ -95,9 +260,29 @@ class LLMInterpreter:
                     compensating_targets=compensating_targets,
                     timeout_sec=effective_timeout,
                 )
+                if validation.source in ("ollama", "ollama_sanitized") and validation.decision is not None:
+                    self.last_ollama_ok = True
+                    self.last_ollama_error = None
+                    return validation.decision, validation.source
+
+                # 2+ invalid fields or non-dict JSON -> deterministic constrained fallback tagged ollama_rejected
                 self.last_ollama_ok = True
-                self.last_ollama_error = None
-                return decision, "ollama"
+                self.last_ollama_error = f"Rejected invalid fields: {', '.join(validation.violations)}"
+                fallback = self._constrained_reasoning(
+                    agent=agent,
+                    measure=measure,
+                    harmonic_context=harmonic_context,
+                    conductor_mood=conductor_mood,
+                    acoustic_feedback=acoustic_feedback,
+                    velocity_obligation=velocity_obligation,
+                    can_ornament=can_ornament,
+                    compensating_targets=compensating_targets,
+                    rng=self._rng,
+                )
+                fallback.reasoning = (
+                    f"{fallback.reasoning} [LLMOutputValidator rejected: {', '.join(validation.violations)}]"
+                )
+                return fallback, "ollama_rejected"
             except Exception as exc:
                 self.last_ollama_ok = False
                 self.last_ollama_error = str(exc)[:140]
@@ -135,7 +320,7 @@ class LLMInterpreter:
         can_ornament: bool,
         compensating_targets: List[str],
         timeout_sec: float = 2.2,
-    ) -> AgentDecisionDetail:
+    ) -> LLMValidationResult:
         obl_str = (
             f"+{velocity_obligation} minimum (Moise+ crescendo obligation)"
             if velocity_obligation > 0
@@ -163,12 +348,10 @@ class LLMInterpreter:
         )
         resp.raise_for_status()
         parsed = json.loads(resp.json().get("response", "{}"))
-        return AgentDecisionDetail(
-            velocity_adjustment=str(parsed.get("velocity_adjustment", "+0")),
-            articulation=str(parsed.get("articulation", "legato")),
-            octave_shift=max(-1, min(1, int(parsed.get("octave_shift", 0)))),
-            ornamentation=str(parsed.get("ornamentation", "none")) if can_ornament else "none",
-            reasoning=str(parsed.get("reasoning", "Ollama LLM interpretation applied.")),
+        return LLMOutputValidator.validate_and_sanitize_decision(
+            parsed,
+            velocity_obligation=velocity_obligation,
+            can_ornament=can_ornament,
         )
 
     @staticmethod

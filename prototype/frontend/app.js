@@ -352,7 +352,12 @@ function connectWs() {
   };
 
   ws.onmessage = (evt) => {
-    handleServerMessage(JSON.parse(evt.data));
+    try {
+      const data = JSON.parse(evt.data);
+      handleServerMessage(data);
+    } catch (err) {
+      console.warn("WS message error:", err);
+    }
   };
 }
 
@@ -1402,6 +1407,7 @@ function drawCompensationArcs(compMap) {
 /* ==================== TABBED INSPECTOR PANELS (XSS-Safe [QUAL-01]) ==================== */
 function renderDecisions(bundle) {
   el.decisionsMeasurePill.textContent = `Measure ${bundle.measure}`;
+  const timingByAgent = new Map((bundle.agent_timings || []).map((t) => [t.agent, t]));
   el.decisionsGrid.innerHTML = bundle.decisions
     .map((d) => {
       const m = AGENT_META[d.agent] || { label: d.agent, color: "#1e1c19" };
@@ -1409,11 +1415,25 @@ function renderDecisions(bundle) {
         d.decision.ornamentation !== "none"
           ? `<span class="pill brass">${escapeHtml(d.decision.ornamentation)}</span>`
           : "";
+      const src = timingByAgent.get(d.agent)?.source || "";
+      let srcBadge = "";
+      if (src === "ollama_sanitized") {
+        srcBadge = `<span class="pill brass" title="LLMOutputValidator sanitized 1 invalid field">LLM Sanitized</span>`;
+      } else if (src === "ollama_rejected") {
+        srcBadge = `<span class="pill red" title="LLMOutputValidator rejected 2+ invalid fields; deterministic fallback used">LLM Rejected</span>`;
+      } else if (src === "deadline_fallback") {
+        srcBadge = `<span class="pill brass" title="DeadlineGuard timeout fallback">DeadlineGuard</span>`;
+      } else if (src === "ollama" || src === "jacamo_ollama") {
+        srcBadge = `<span class="pill green" title="Validated Ollama LLM response">Ollama</span>`;
+      }
+      const badges = orn || srcBadge
+        ? `<span style="display:inline-flex; gap:4px; align-items:center;">${srcBadge}${orn}</span>`
+        : "";
       return `
         <div class="dec-card">
           <div class="dec-head">
             <strong style="color:${m.color}">${escapeHtml(m.label)} <span style="font-weight:400; color:var(--muted);">(${escapeHtml(d.role)})</span></strong>
-            ${orn}
+            ${badges}
           </div>
           <div class="dec-params mono">
             vel ${escapeHtml(d.decision.velocity_adjustment)} · ${escapeHtml(d.decision.articulation)} · oct ${escapeHtml(d.decision.octave_shift)}
