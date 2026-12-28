@@ -24,7 +24,7 @@ const AGENT_META = {
     role: "CanonLeader",
     group: "StringsGroup",
     duty: "Canon Voice",
-    color: "#b84a5b",
+    color: "#0f766e",
     channel: "Ch 3",
     faultVerb: "Bow Fault",
   },
@@ -33,7 +33,7 @@ const AGENT_META = {
     role: "SectionLeader",
     group: "HarmonyKeysGroup",
     duty: "Harmony & Backup",
-    color: "#2b5f8a",
+    color: "#334155",
     channel: "Ch 0",
     faultVerb: "Key Lock",
   },
@@ -57,6 +57,18 @@ const STAGE_POS = {
   violin_1: { x: 164, y: 260 },
   violin_2: { x: 596, y: 260 },
   maestro: { x: 380, y: 270 },
+};
+
+// Luminous colors tailored for dark obsidian-and-brass stage plaques & floor ripples
+const STAGE_BADGE_COLORS = {
+  violin_1: "#f6c46a",
+  violin_2: "#5eead4",
+  piano: "#cbd5e1",
+  cello: "#d8b4fe",
+  maestro: "#f0cc84",
+  faulted: "#ff7b8a",
+  compensating: "#7cc4ff",
+  halted: "#f3c778",
 };
 
 const SVG_NS = "http://www.w3.org/2000/svg";
@@ -151,6 +163,7 @@ const el = {
   maestroMoodPill: document.getElementById("maestroMoodPill"),
 
   stageCompArcs: document.getElementById("stageCompArcs"),
+  stageRipplesLayer: document.getElementById("stageRipplesLayer"),
   stageNotesLayer: document.getElementById("stageNotesLayer"),
   stageThoughtsLayer: document.getElementById("stageThoughtsLayer"),
   chkShowThoughts: document.getElementById("chkShowThoughts"),
@@ -200,6 +213,13 @@ function showToast(msg, isDanger = false) {
   }, 4600);
 }
 
+function updatePerformingBodyClass() {
+  document.body.classList.toggle("is-performing", Boolean(state.running && !state.paused));
+}
+
+const ICON_SPEAKER_ON = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><path d="M15.54 8.46a5 5 0 0 1 0 7.07"></path></svg>`;
+const ICON_SPEAKER_MUTED = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="11 5 6 9 2 9 2 15 6 15 11 19 11 5"></polygon><line x1="23" y1="9" x2="17" y2="15"></line><line x1="17" y1="9" x2="23" y2="15"></line></svg>`;
+
 /* ==================== INITIAL DOM SETUP ==================== */
 function initViews() {
   const maestroStripHtml = `
@@ -209,7 +229,7 @@ function initViews() {
           <div class="inst-info-top">
             <span class="inst-name">MaestroAgent</span>
             <span class="inst-role">Conductor · OrchestraGroup · Moise+ Lead</span>
-            <span class="pill" id="instStatus-maestro">Idle</span>
+            <span class="status-dot-chip" id="instStatus-maestro">Idle</span>
           </div>
           <div style="font-size:0.73rem; color:var(--muted); margin-top:3px;" id="maestroSubNote">
             Conducts tempo, norms &amp; crisis delegation (click to simulate illness)
@@ -232,7 +252,7 @@ function initViews() {
             <div class="inst-info-top">
               <span class="inst-name">${m.label}</span>
               <span class="inst-role">${m.role} · ${m.duty} · ${m.channel}</span>
-              <span class="pill" id="instStatus-${id}">Idle</span>
+              <span class="status-dot-chip" id="instStatus-${id}">Idle</span>
             </div>
             <div class="inst-meter-row" title="Velocity published to AcousticSpaceArtifact">
               <div class="vu-track">
@@ -242,7 +262,7 @@ function initViews() {
             </div>
           </div>
           <div class="inst-actions">
-            <button class="btn-icon" data-mute-agent="${id}" title="Mute / Unmute audio">Mute</button>
+            <button class="btn-icon btn-mute-icon" data-mute-agent="${id}" title="Mute / Unmute audio" aria-label="Mute / Unmute audio">${ICON_SPEAKER_ON}</button>
             <button class="btn-fault" id="btnFault-${id}" data-fault-agent="${id}">${m.faultVerb}</button>
           </div>
         </div>
@@ -255,7 +275,8 @@ function initViews() {
       const agent = btn.getAttribute("data-mute-agent");
       const muted = audio.toggleMuteAgent(agent);
       btn.classList.toggle("muted", muted);
-      btn.textContent = muted ? "Muted" : "Mute";
+      btn.innerHTML = muted ? ICON_SPEAKER_MUTED : ICON_SPEAKER_ON;
+      btn.title = muted ? "Unmute audio" : "Mute audio";
     });
   });
 
@@ -568,6 +589,7 @@ function handleServerMessage(msg) {
 
     case "session_paused":
       state.paused = true;
+      updatePerformingBodyClass();
       audio.pauseSession();
       el.stageStatusPill.textContent = "Paused";
       el.stageStatusPill.className = "pill brass";
@@ -593,7 +615,7 @@ function handleServerMessage(msg) {
       el.maestroBanner.classList.add("crisis");
       setAgentThought(
         "maestro",
-        msg.thought || "Stomach ache! Stopping baton — cannot conduct!",
+        "Oh! My stomach hurts — stopping the baton for a moment!",
         "fault",
         msg.directive
       );
@@ -613,14 +635,20 @@ function handleServerMessage(msg) {
       if (val) val.textContent = "vel 0";
       if (statusPill && !state.faultedAgents.has(aid)) {
         statusPill.textContent = "Halted (No Maestro)";
-        statusPill.className = "pill brass";
+        statusPill.className = "status-dot-chip is-warn";
       }
       if (badge && !state.faultedAgents.has(aid)) {
         badge.textContent = "Halted · Maestro Stopped";
-        badge.setAttribute("fill", "#8c6018");
+        badge.setAttribute("fill", STAGE_BADGE_COLORS.halted);
       }
       if (!msg.already_faulted) {
-        setAgentThought(aid, msg.thought || "Maestro stopped — halting my instrument!", "crisis", msg.thought);
+        const haltLine = {
+          violin_1: "Maestro stopped — pausing my Violin 1!",
+          violin_2: "Maestro stopped — pausing my Violin 2!",
+          piano: "Maestro stopped — pausing my Piano!",
+          cello: "Maestro stopped — pausing my Cello!",
+        }[aid] || "Maestro stopped — halting my instrument!";
+        setAgentThought(aid, haltLine, "crisis", msg.thought || haltLine);
       }
       break;
     }
@@ -646,7 +674,7 @@ function handleServerMessage(msg) {
         el.maestroBanner.classList.add("crisis");
         setAgentThought(
           "maestro",
-          msg.thought || "Stomach ache! All instruments halted — waiting to recover.",
+          "Everyone stopped safely — waiting until I feel better!",
           "fault",
           msg.directive
         );
@@ -682,7 +710,7 @@ function handleServerMessage(msg) {
         el.maestroBanner.classList.add("crisis");
         setAgentThought(
           "maestro",
-          "Quorum < 2 healthy! Holding orchestra until musicians recover.",
+          "Too few players left — pausing until two return!",
           "fault",
           msg.directive
         );
@@ -702,6 +730,7 @@ function handleServerMessage(msg) {
 
     case "session_resumed":
       state.paused = false;
+      updatePerformingBodyClass();
       state.quorumHold = false;
       state.maestroFaulted = false;
       state.maestroHaltedAgents.clear();
@@ -868,7 +897,7 @@ function handleServerMessage(msg) {
               statusPill.textContent = "Faulted (vel=0)";
               statusPill.className = "pill red";
             }
-            setAgentThought(id, `${AGENT_META[id]?.faultVerb || "Fault"}! Silent (vel=0) until repaired.`, "fault");
+            setAgentThought(id, FAULT_SPEECH_LINES[id] || "Out of action until repaired!", "fault");
           } else if (!state.running) {
             audio.setFaultMuted(id, false);
             state.faultedAgents.delete(id);
@@ -1111,7 +1140,7 @@ function renderPlayingMeta(bundle) {
         statusPill.className = "pill slate";
       } else {
         statusPill.textContent = "Playing";
-        statusPill.className = "pill green";
+        statusPill.className = "status-dot-chip is-live";
       }
     }
   }
@@ -1164,18 +1193,125 @@ function syncCadenzaButton() {
 }
 
 /* ==================== STAGE FAULTS, MAESTRO ILLNESS & THOUGHT BUBBLES ==================== */
+const SHORT_NAME = {
+  violin_1: "Violin 1",
+  violin_2: "Violin 2",
+  piano: "Piano",
+  cello: "Cello",
+  maestro: "Maestro",
+};
+
+const ROLE_CUE = {
+  violin_1: "take the melody",
+  violin_2: "cover the canon",
+  piano: "fill the harmony",
+  cello: "take the bass",
+};
+
+const FAULT_SPEECH_LINES = {
+  violin_1: "My string just snapped! Pausing until it's fixed.",
+  violin_2: "My bow slipped out! Quiet until I'm back.",
+  piano: "My keys are stuck! Stepping out until repaired.",
+  cello: "My bass string snapped! Silent until it's fixed.",
+};
+
+function buildNaturalStageThought(agentId, bundle, isFaulted, isComp) {
+  const compMap = bundle?.compensation_map || {};
+  const entries = Object.entries(compMap);
+
+  if (agentId === "maestro") {
+    if (state.quorumHold) {
+      return "Too few players left — pausing until two return.";
+    }
+    if (bundle?.crisis_active && entries.length > 0) {
+      const bpmStr = bundle.bpm ? `${Number(bundle.bpm).toFixed(1)} BPM` : "";
+      if (entries.length === 1) {
+        const [missing, helper] = entries[0];
+        const mName = SHORT_NAME[missing] || missing;
+        const hName = SHORT_NAME[helper] || helper;
+        const cue = ROLE_CUE[missing] || "cover the part";
+        return bpmStr
+          ? `${mName} is out — ${hName}, ${cue}! Slowing to ${bpmStr}.`
+          : `${mName} is out — ${hName}, ${cue}!`;
+      }
+      const uniqueHelpers = [...new Set(entries.map(([, h]) => h))];
+      const missingNames = entries.map(([m]) => SHORT_NAME[m] || m);
+      if (uniqueHelpers.length === 1) {
+        const hName = SHORT_NAME[uniqueHelpers[0]] || uniqueHelpers[0];
+        return bpmStr
+          ? `${missingNames.join(" & ")} are out — ${hName}, cover both! ${bpmStr}.`
+          : `${missingNames.join(" & ")} are out — ${hName}, cover both!`;
+      }
+      const helperNames = uniqueHelpers.map((h) => SHORT_NAME[h] || h);
+      return bpmStr
+        ? `${entries.length} players out — ${helperNames.join(" & ")}, cover the gaps! ${bpmStr}.`
+        : `${entries.length} players out — ${helperNames.join(" & ")}, cover the gaps!`;
+    }
+    return "Hold steady, everyone — we'll adjust together!";
+  }
+
+  if (isFaulted) {
+    return FAULT_SPEECH_LINES[agentId] || "Stepping out until I'm repaired!";
+  }
+
+  if (isComp) {
+    const targets = entries.filter(([, h]) => h === agentId).map(([m]) => m);
+    if (agentId === "piano") {
+      if (targets.includes("violin_1") && targets.includes("violin_2")) {
+        return "I'll carry both violin melodies on piano!";
+      }
+      if (targets.includes("violin_1") && targets.includes("cello")) {
+        return "Got Violin 1's melody and Cello's bass covered!";
+      }
+      if (targets.includes("violin_2") && targets.includes("cello")) {
+        return "Covering the canon and doubling the bass line!";
+      }
+      if (targets.includes("cello")) {
+        return "No worries, I'll double the bass in my left hand!";
+      }
+      if (targets.includes("violin_1")) {
+        return "I've got Violin 1's melody in my right hand!";
+      }
+      if (targets.includes("violin_2")) {
+        return "Weaving Violin 2's canon into my chords!";
+      }
+    }
+    if (agentId === "violin_2") {
+      if (targets.includes("violin_1")) return "I'll step up and lead the main melody!";
+      if (targets.includes("cello")) return "Holding a warm low line to cover Cello!";
+      if (targets.includes("piano")) return "Adding harmony notes to fill Piano's space!";
+    }
+    if (agentId === "cello") {
+      if (targets.includes("piano")) return "Playing broken chords to cover Piano's harmony!";
+      if (targets.includes("violin_1")) return "Bringing the theme forward while Violin 1 is out!";
+      if (targets.includes("violin_2")) return "Supporting the canon line from the bass!";
+    }
+    if (agentId === "violin_1") {
+      if (targets.includes("violin_2")) return "Adding double-stops to cover Violin 2!";
+      if (targets.includes("piano")) return "Filling the phrase texture while Piano is out!";
+      if (targets.includes("cello")) return "Anchoring the phrase until Cello returns!";
+    }
+    const tNames = targets.map((t) => SHORT_NAME[t] || t).join(" & ");
+    return `Covering ${tNames} until they're back!`;
+  }
+
+  return "";
+}
+
 function formatAgentThought(rawReasoning) {
   if (!rawReasoning) return "";
   let txt = String(rawReasoning).trim();
-  // Strip bracketed technical prefixes like "[Jason BDI MaestroAgent] "
-  txt = txt.replace(/^\[[^\]]+\]\s*/g, "").trim();
-  // If Jason BDI prepended "PlanThought | LLMReason", prioritize the agent's own concise BDI plan thought
+  // Strip leading/trailing bracketed technical prefixes like "[Jason BDI MaestroAgent]"
+  txt = txt.replace(/^\[[^\]]+\]\s*/g, "").replace(/\s*\[[^\]]+\]$/g, "").trim();
+  // If Jason BDI prepended "PlanThought | LLMReason", prefer the agent's concise plan thought
   if (txt.includes(" | ")) {
     txt = txt.split(" | ")[0].trim();
   }
-  // Keep concise inside stage bubble (full verbatim text stays in hover tooltip)
-  if (txt.length > 74) {
-    txt = txt.slice(0, 71).trimEnd() + "…";
+  // Never slice mid-word: only trim on a clean word boundary if unexpectedly very long
+  if (txt.length > 120) {
+    const cut = txt.slice(0, 120);
+    const lastSpace = cut.lastIndexOf(" ");
+    txt = (lastSpace > 60 ? cut.slice(0, lastSpace) : cut).trimEnd() + "…";
   }
   return txt;
 }
@@ -1205,8 +1341,8 @@ function clearThoughtBubbles() {
 }
 
 function renderThoughtBubbles(bundle) {
-  // Show thought bubbles ONLY during meaningful agent-coordination events (faults, compensation, Maestro crisis/illness, Quorum HOLD)
-  // so the stage clearly conveys inter-agent awareness & communication without cluttering calm playback!
+  // Show concise, natural spoken bubbles during coordination events (faults, compensation, Maestro crisis/illness, Quorum HOLD)
+  // Full technical BDI / CArtAgO / Moise+ reasoning stays intact in hover tooltip (`title`) and Decisions tab.
   if (!bundle || !Array.isArray(bundle.decisions)) return;
   if (state.maestroFaulted) return; // Preserve live Maestro-unwell + musician halt cascade bubbles
 
@@ -1224,9 +1360,10 @@ function renderThoughtBubbles(bundle) {
 
     if (id === "maestro") {
       if (bundle.crisis_active || state.quorumHold) {
+        const spoken = buildNaturalStageThought("maestro", bundle, false, false) || formatAgentThought(raw || bundle.conductor_directive);
         setAgentThought(
           "maestro",
-          formatAgentThought(raw || bundle.conductor_directive),
+          spoken,
           state.quorumHold ? "fault" : "crisis",
           `[MaestroAgent · M${bundle.measure}] ${raw || bundle.conductor_directive}`
         );
@@ -1240,16 +1377,18 @@ function renderThoughtBubbles(bundle) {
     const isComp = !isFaulted && compHelpers.has(id);
 
     if (isFaulted) {
+      const spoken = buildNaturalStageThought(id, bundle, true, false) || formatAgentThought(raw);
       setAgentThought(
         id,
-        formatAgentThought(raw || `${AGENT_META[id]?.faultVerb || "Fault"}! Silent (vel=0) until repaired.`),
+        spoken,
         "fault",
         `[${AGENT_META[id]?.label || id} · M${bundle.measure}] ${raw}`
       );
     } else if (isComp) {
+      const spoken = buildNaturalStageThought(id, bundle, false, true) || formatAgentThought(raw);
       setAgentThought(
         id,
-        formatAgentThought(raw),
+        spoken,
         "crisis",
         `[${AGENT_META[id]?.label || id} · M${bundle.measure}] ${raw}`
       );
@@ -1273,7 +1412,7 @@ function syncMaestroVisuals() {
   if (faultMark) faultMark.style.display = isUnwell ? "block" : "none";
   if (badge) {
     badge.textContent = isUnwell ? "Unwell · Orchestra HOLD" : "Conductor · Moise+ Lead";
-    badge.setAttribute("fill", isUnwell ? "#8b2635" : "#6f4325");
+    badge.setAttribute("fill", isUnwell ? STAGE_BADGE_COLORS.faulted : STAGE_BADGE_COLORS.maestro);
   }
   if (strip) strip.classList.toggle("faulted", isUnwell);
   if (statusPill) {
@@ -1282,10 +1421,10 @@ function syncMaestroVisuals() {
       statusPill.className = "pill red";
     } else if (state.running) {
       statusPill.textContent = "Conducting";
-      statusPill.className = "pill green";
+      statusPill.className = "status-dot-chip is-live";
     } else {
       statusPill.textContent = "Idle";
-      statusPill.className = "pill";
+      statusPill.className = "status-dot-chip";
     }
   }
   if (btn) {
@@ -1340,16 +1479,16 @@ function syncFaultVisuals() {
     if (badge) {
       if (isFaulted) {
         badge.textContent = "Faulted · velocity=0";
-        badge.setAttribute("fill", "#8b2635");
+        badge.setAttribute("fill", STAGE_BADGE_COLORS.faulted);
       } else if (isComp) {
         const targets = Object.entries(compMap)
           .filter(([, h]) => h === id)
           .map(([m]) => AGENT_META[m]?.label || m);
         badge.textContent = `Covering ${targets.join(" + ")}`;
-        badge.setAttribute("fill", "#2c5282");
+        badge.setAttribute("fill", STAGE_BADGE_COLORS.compensating);
       } else {
         badge.textContent = `${meta.role} · ${meta.duty}`;
-        badge.setAttribute("fill", meta.color);
+        badge.setAttribute("fill", STAGE_BADGE_COLORS[id] || "#fbf5e8");
       }
     }
   }
@@ -1367,38 +1506,59 @@ function drawCompensationArcs(compMap) {
     const to = STAGE_POS[missing];
     if (!from || !to) continue;
 
-    const midX = (from.x + to.x) / 2;
-    const midY = (from.y + to.y) / 2 - 42;
+    const isVerticalPair = Math.abs(from.x - to.x) < 100;
+    const midX = isVerticalPair
+      ? (from.x < 380 ? from.x + 112 : from.x - 112)
+      : (from.x + to.x) / 2;
+    const midY = isVerticalPair
+      ? (from.y + to.y) / 2 + 18
+      : (from.y + to.y) / 2 - 42;
+
+    const glowPath = document.createElementNS(SVG_NS, "path");
+    glowPath.setAttribute("d", `M ${from.x} ${from.y} Q ${midX} ${midY} ${to.x} ${to.y}`);
+    glowPath.setAttribute("fill", "none");
+    glowPath.setAttribute("stroke", "#ff5a6e");
+    glowPath.setAttribute("stroke-width", "6");
+    glowPath.setAttribute("stroke-linecap", "round");
+    glowPath.setAttribute("opacity", "0.22");
+    el.stageCompArcs.appendChild(glowPath);
 
     const path = document.createElementNS(SVG_NS, "path");
     path.setAttribute("d", `M ${from.x} ${from.y} Q ${midX} ${midY} ${to.x} ${to.y}`);
+    path.setAttribute("class", "comp-arc-flow");
     path.setAttribute("fill", "none");
-    path.setAttribute("stroke", "#8b2635");
-    path.setAttribute("stroke-width", "2.2");
+    path.setAttribute("stroke", "#ff6b7d");
+    path.setAttribute("stroke-width", "2.4");
     path.setAttribute("stroke-dasharray", "6 5");
-    path.setAttribute("opacity", "0.85");
+    path.setAttribute("opacity", "0.96");
     path.setAttribute("marker-end", "url(#compArrow)");
     el.stageCompArcs.appendChild(path);
 
-    const labelText = `${AGENT_META[helper].label} → ${AGENT_META[missing].label}`;
+    const shortFrom = AGENT_META[helper].label.replace(/Agent$/, "");
+    const shortTo = AGENT_META[missing].label.replace(/Agent$/, "");
+    const labelText = `${shortFrom} → ${shortTo}`;
+    const labelX = isVerticalPair ? (from.x < 380 ? midX - 18 : midX + 18) : midX;
+    const labelY = isVerticalPair ? midY + 4 : midY - 6;
     const bg = document.createElementNS(SVG_NS, "rect");
-    const boxW = labelText.length * 6.2 + 16;
-    bg.setAttribute("x", String(midX - boxW / 2));
-    bg.setAttribute("y", String(midY - 12));
+    const boxW = labelText.length * 6.0 + 18;
+    bg.setAttribute("x", String(labelX - boxW / 2));
+    bg.setAttribute("y", String(labelY - 11));
     bg.setAttribute("width", String(boxW));
     bg.setAttribute("height", "20");
     bg.setAttribute("rx", "10");
-    bg.setAttribute("fill", "#ffffff");
-    bg.setAttribute("stroke", "#d9b4ba");
+    bg.setAttribute("fill", "#240b10");
+    bg.setAttribute("fill-opacity", "0.92");
+    bg.setAttribute("stroke", "#f06575");
+    bg.setAttribute("stroke-width", "1.1");
     el.stageCompArcs.appendChild(bg);
 
     const txt = document.createElementNS(SVG_NS, "text");
-    txt.setAttribute("x", String(midX));
-    txt.setAttribute("y", String(midY + 2));
+    txt.setAttribute("x", String(labelX));
+    txt.setAttribute("y", String(labelY + 2.5));
     txt.setAttribute("text-anchor", "middle");
-    txt.setAttribute("font-size", "9.8");
+    txt.setAttribute("font-size", "9.2");
     txt.setAttribute("font-weight", "700");
-    txt.setAttribute("fill", "#8b2635");
+    txt.setAttribute("fill", "#ffe4e8");
     txt.textContent = labelText;
     el.stageCompArcs.appendChild(txt);
   }
@@ -1430,7 +1590,7 @@ function renderDecisions(bundle) {
         ? `<span style="display:inline-flex; gap:4px; align-items:center;">${srcBadge}${orn}</span>`
         : "";
       return `
-        <div class="dec-card">
+        <div class="dec-card" style="border-top: 2.5px solid ${m.color};">
           <div class="dec-head">
             <strong style="color:${m.color}">${escapeHtml(m.label)} <span style="font-weight:400; color:var(--muted);">(${escapeHtml(d.role)})</span></strong>
             ${badges}
@@ -1518,6 +1678,27 @@ function renderPqTable(bundle) {
 }
 
 /* ==================== 60FPS CONCERT STAGE & PIANO ROLL ==================== */
+function spawnAcousticRipple(agent) {
+  if (!el.stageRipplesLayer) return;
+  const pos = STAGE_POS[agent];
+  if (!pos) return;
+  const compHelpers = new Set(Object.values(state.compensationMap || {}));
+  const isComp = compHelpers.has(agent);
+  const strokeCol = isComp ? "#60a5fa" : (STAGE_BADGE_COLORS[agent] || "#f6c46a");
+
+  const ring = document.createElementNS(SVG_NS, "ellipse");
+  ring.setAttribute("class", "stage-ripple");
+  ring.setAttribute("cx", String(pos.x));
+  ring.setAttribute("cy", String(pos.y + 18));
+  ring.setAttribute("rx", "40");
+  ring.setAttribute("ry", "15");
+  ring.setAttribute("fill", "none");
+  ring.setAttribute("stroke", strokeCol);
+  ring.setAttribute("stroke-width", isComp ? "2.2" : "1.6");
+  el.stageRipplesLayer.appendChild(ring);
+  setTimeout(() => ring.remove(), 1650);
+}
+
 function spawnFloatingNote(agent) {
   const pos = STAGE_POS[agent];
   if (!pos) return;
@@ -1526,7 +1707,7 @@ function spawnFloatingNote(agent) {
   node.textContent = glyph;
   node.setAttribute("font-size", String(13 + Math.round(Math.random() * 5)));
   node.setAttribute("font-weight", "700");
-  node.setAttribute("fill", AGENT_META[agent]?.color || "#8b2635");
+  node.setAttribute("fill", STAGE_BADGE_COLORS[agent] || "#f6c46a");
   el.stageNotesLayer.appendChild(node);
 
   state.floatingNotes.push({
@@ -1640,6 +1821,7 @@ function animateConcertStage(elapsedMs, playingBundle) {
     if (!isSilent && vel > 0 && nowPerf - state.lastNoteSpawnByAgent[id] > 820 + Math.random() * 500) {
       state.lastNoteSpawnByAgent[id] = nowPerf;
       spawnFloatingNote(id);
+      spawnAcousticRipple(id);
     }
   }
 }
@@ -1702,10 +1884,17 @@ function drawPianoRoll(elapsedMs) {
   const maxMidi = 89;
   const midiToY = (midi) => H - 22 - ((midi - minMidi) / (maxMidi - minMidi)) * (H - 44);
 
-  ctx.strokeStyle = "rgba(110, 102, 88, 0.14)";
+  const registerGuides = [
+    { midi: 84, label: "C6" },
+    { midi: 72, label: "C5" },
+    { midi: 60, label: "C4" },
+    { midi: 48, label: "C3" },
+    { midi: 36, label: "C2" },
+  ];
+  ctx.strokeStyle = "rgba(110, 102, 88, 0.16)";
   ctx.lineWidth = 1;
-  for (let m = 42; m <= 86; m += 5) {
-    const y = midiToY(m);
+  for (const g of registerGuides) {
+    const y = midiToY(g.midi);
     ctx.beginPath();
     ctx.moveTo(0, y);
     ctx.lineTo(W, y);
@@ -1752,12 +1941,20 @@ function drawPianoRoll(elapsedMs) {
       ctx.fill();
 
       if (isNow) {
+        ctx.save();
+        ctx.shadowColor = fillCol;
+        ctx.shadowBlur = 9;
+        ctx.fillStyle = fillCol;
+        ctx.beginPath();
+        ctx.roundRect(x, y, w, 9, 4);
+        ctx.fill();
+        ctx.restore();
         ctx.strokeStyle = "#1e1c19";
         ctx.lineWidth = 1.6;
         ctx.stroke();
       } else if (ev.compensated) {
-        ctx.strokeStyle = "#8b2635";
-        ctx.lineWidth = 1.4;
+        ctx.strokeStyle = "#dc2626";
+        ctx.lineWidth = 2.2;
         ctx.stroke();
       } else if (isFuture) {
         ctx.setLineDash([3, 2]);
@@ -1770,6 +1967,12 @@ function drawPianoRoll(elapsedMs) {
   }
   ctx.globalAlpha = 1.0;
 
+  const phGrad = ctx.createLinearGradient(playheadX - 24, 0, playheadX + 6, 0);
+  phGrad.addColorStop(0, "rgba(139, 38, 53, 0)");
+  phGrad.addColorStop(1, "rgba(139, 38, 53, 0.14)");
+  ctx.fillStyle = phGrad;
+  ctx.fillRect(playheadX - 24, 0, 24, H);
+
   ctx.strokeStyle = "#8b2635";
   ctx.lineWidth = 2;
   ctx.beginPath();
@@ -1777,17 +1980,38 @@ function drawPianoRoll(elapsedMs) {
   ctx.lineTo(playheadX, H);
   ctx.stroke();
 
-  ctx.fillStyle = "#8b2635";
   ctx.font = "700 10.5px -apple-system, sans-serif";
-  ctx.fillText("LIVE AUDIO (N)", playheadX - 38, H - 6);
-  ctx.fillStyle = "#2c5282";
-  ctx.fillText("LOOK-AHEAD BUFFER (N+1) →", playheadX + 12, H - 6);
+  ctx.fillStyle = "#8b2635";
+  ctx.textAlign = "right";
+  ctx.fillText("LIVE AUDIO (N)", playheadX - 10, H - 6);
+  ctx.fillStyle = "#2563eb";
+  ctx.textAlign = "left";
+  ctx.fillText("LOOK-AHEAD BUFFER (N+1) →", playheadX + 10, H - 6);
+
+  // Subtle left-edge pitch-register gutter (C6..C2)
+  ctx.fillStyle = "rgba(251, 248, 241, 0.88)";
+  ctx.fillRect(0, 0, 28, H);
+  ctx.strokeStyle = "rgba(110, 102, 88, 0.18)";
+  ctx.lineWidth = 1;
+  ctx.beginPath();
+  ctx.moveTo(28, 0);
+  ctx.lineTo(28, H);
+  ctx.stroke();
+  ctx.font = "600 9.5px ui-monospace, Menlo, monospace";
+  ctx.fillStyle = "rgba(92, 83, 70, 0.72)";
+  ctx.textAlign = "center";
+  for (const g of registerGuides) {
+    const y = midiToY(g.midi);
+    ctx.fillText(g.label, 14, y + 3);
+  }
+  ctx.textAlign = "left";
 
   ctx.restore();
 }
 
 /* ==================== USER CONTROLS ==================== */
 function updatePlayButton() {
+  updatePerformingBodyClass();
   if (state.running) {
     el.btnStartStop.classList.add("playing");
     el.playBtnText.textContent = "Stop";

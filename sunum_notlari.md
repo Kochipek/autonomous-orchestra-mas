@@ -2,8 +2,8 @@
 **Proje:** Otonom Klasik Müzik Orkestrası (Çok Etmenli Sistem — MAS)  
 **Ders:** Çok Etmenli Yapay Zekâ (Yüksek Lisans) — Proje Öneri Sunumu  
 **Sunumu Hazırlayanlar:** İpek Koçhisarlı & Ece Savran  
-**Sunum Dosyası:** `Otonom_Orkestra_MAS_Proje_Oneri_Sunumu.pptx`  
-**Hedef Süre:** **~3.5 – 4.5 dakika** (5 slayt — 5 dakikalık slota rahatça sığar, soru–cevaba alan bırakır)
+**Sunum Dosyası:** `Otonom_Orkestra_MAS_Proje_Oneri_Sunumu_v2.pptx`  
+**Hedef Süre:** **~4.5 – 5.0 dakika** (6 slayt — uçtan uca görsel mimari akış slaytı dahil)
 
 ---
 
@@ -11,19 +11,20 @@
 
 ### Konuşmacı Paylaşımı İçin Esnek Akış
 Konuşmacı notlarında bilerek isim ayrımı yazılmamıştır; tüm metin *"biz / projemizde"* diliyle akıcıdır:
-* **Tek kişi sunacaksa:** Slayt 1'den Slayt 5'e kesintisiz okunabilir.
-* **İki kişi bölüşecekse:** Doğal bölünme noktası **Slayt 1–3** (Kapak, Problem, JaCaMo/BDI + LLM + Look-Ahead) ve **Slayt 4–5** (AI Destekli Metodoloji, Değerlendirme & Geri Bildirim) şeklindedir.
+* **Tek kişi sunacaksa:** Slayt 1'den Slayt 6'ya kesintisiz okunabilir.
+* **İki kişi bölüşecekse:** Doğal bölünme noktası **Slayt 1–4** (Kapak, Problem, JaCaMo/BDI, Uçtan Uca Mimari Akış) ve **Slayt 5–6** (AI Destekli Metodoloji, Değerlendirme & Geri Bildirim) şeklindedir.
 
-### Süre Planı (5 Slayt)
+### Süre Planı (6 Slayt)
 
 | Slayt | Başlık | Hedef Süre |
 | --- | --- | --- |
 | **Slayt 1** | Kapak — Otonom Klasik Müzik Orkestrası | ~25 sn |
-| **Slayt 2** | Problem ve Motivasyon *(+ 1 cümle 3 katmanlı mimari özeti)* | ~50 sn |
-| **Slayt 3** | BDI Ajan Yapısı, CArtAgO Çevresi ve Moise+ *(+ kısa LLM & Look-Ahead özeti)* | ~80 sn |
-| **Slayt 4** | İnsan Denetimli AI Destekli Geliştirme Yaklaşımı | ~40 sn |
-| **Slayt 5** | Değerlendirme Metrikleri ve Hocamızdan Geri Bildirim *(2 başlık)* | ~40 sn |
-| **TOPLAM** | **5 Slayt** | **~3 dk 55 sn – 4 dk 30 sn** |
+| **Slayt 2** | Problem ve Motivasyon *(+ 1 cümle 3 katmanlı mimari özeti)* | ~45 sn |
+| **Slayt 3** | BDI Ajan Yapısı, CArtAgO Çevresi ve Moise+ | ~65 sn |
+| **Slayt 4** | Bir Ölçü Nasıl Çalınır? (Uçtan Uca Basit Akış) | ~45 sn |
+| **Slayt 5** | İnsan Denetimli AI Destekli Geliştirme Yaklaşımı | ~40 sn |
+| **Slayt 6** | Değerlendirme Metrikleri ve Hocamızdan Geri Bildirim *(2 başlık)* | ~40 sn |
+| **TOPLAM** | **6 Slayt** | **~4 dk 20 sn – 5 dk** |
 
 ---
 
@@ -50,12 +51,25 @@ Konuşmacı notlarında bilerek isim ayrımı yazılmamıştır; tüm metin *"bi
 >
 > LLM'in yüzlerce milisaniyelik düşünme süresinin müziği kesmemesi için de **Look-Ahead (ileri tamponlama)** stratejisi uyguluyoruz: tarayıcı *Ölçü N*'i çalarken beş ajan paralel olarak *Ölçü N+1*'i önceden hazırlayıp zaman damgalı paket olarak gönderiyor, böylece ritim hiç bozulmuyor.
 
-### Slayt 4 — İnsan Denetimli AI Destekli Geliştirme Yaklaşımı (~40 sn)
+### Slayt 4 — Bir Ölçü Nasıl Çalınır? (Uçtan Uca Basit Akış) (~45 sn)
+> Bu slaytta bir ölçünün baştan sona nasıl çalındığını beş basit adımda gösterdik.
+>
+> 1. adımda ortak **CArtAgO** ortamı var: `Metronome` tempoyu ve `tick` sinyalini veriyor, `SheetMusic` akor ve partisyonu tutuyor, `AcousticSpace` ise salondaki ses seviyelerini ve arıza anındaki sıfır sessizliğini yansıtıyor.
+>
+> 2. adımda `tick` sinyali geldiğinde `Maestro` ile 4 enstrüman ajanı (`1. Keman`, `2. Keman`, `Piyano`, `Çello`) **Moise+** kurallarına uyarak paralel uyanıyor.
+>
+> 3. adımda dört müzisyen aynı anda yerel **Ollama LLM**'e danışıyor. LLM girdi olarak rol, akor, şef direktifi, diğerlerinin sesi ve kriz durumunu alıyor; çıktı olarak ham nota değil, **5 JSON** yorum parametresi (şiddet, stil, oktav, süsleme ve gerekçe) döndürüyor. Eğer LLM süre sınırını aşarsa alttaki **DeadlineGuard** devreye girip isteği kesiyor ve 0 ms'de güvenli temel notayı doğrudan 4. adıma gönderiyor.
+>
+> 4. adımda **HarmonyGuardian** olası disonansları en yakın akor sesine yuvarlıyor ve **Look-Ahead** `N+1` paketi hazırlanıyor. 5. adımda bu paket **WebSocket** ile tarayıcıya ulaşıp 28 offline MP3 ve 60 fps sahne üzerinde çalınıyor.
+>
+> En alttaki zaman çizelgesinde gördüğünüz gibi: hoparlör *Ölçü N*'i çalarken ajanlar *Ölçü N+1*'i yaklaşık yarım saniyede bitirip ~2.8 saniye önceden hazır ediyor; bu yüzden müzik hiç takılmıyor.
+
+### Slayt 5 — İnsan Denetimli AI Destekli Geliştirme Yaklaşımı (~40 sn)
 > Hocamızın yönergesi doğrultusunda geliştirme sürecimizi şeffaf biçimde paylaşmak istiyoruz. Kod üretimini hızlandırmak için yapay zekâ destekli kodlamadan (*vibe coding*) faydalanıyor, ancak mimari tasarım, MAS sınırları ve doğrulama sorumluluğunu tamamen kendimiz yürütüyoruz.
 >
 > İlk yapay zekâ taslaklarında ortaya çıkan bloklayıcı JaCaMo çağrıları, tüketilmeyen dekoratif kuyruk, enstrüman aralığı ve Moise+ şema uyumsuzluğu gibi eksikleri tek tek kod denetimi ve otomatik testlerle tespit edip revize ediyoruz. İsterseniz soru–cevap kısmında bu revizyonların somut örneklerini de paylaşabiliriz.
 
-### Slayt 5 — Değerlendirme Metrikleri ve Hocamızdan Geri Bildirim (~40 sn)
+### Slayt 6 — Değerlendirme Metrikleri ve Hocamızdan Geri Bildirim (~40 sn)
 > Sistemi 60–110 BPM aralığında paralel Ollama gecikmesi, `DeadlineGuard` oranı, kriz telafi süresi, `HarmonyGuardian` düzeltmeleri ve Moise+ norm uyumu metrikleriyle ölçeceğiz.
 >
 > İlerleyen adımlarımıza yön vermesi için sizden özellikle **iki konuda** geri bildirim almak isteriz:
